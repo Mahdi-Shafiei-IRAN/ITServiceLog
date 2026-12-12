@@ -1,7 +1,70 @@
 """ویجت‌های کمکی مشترک."""
-from PySide6.QtWidgets import QWidget, QHBoxLayout, QVBoxLayout, QLineEdit, QToolButton
+from PySide6.QtWidgets import (QWidget, QHBoxLayout, QVBoxLayout, QLineEdit,
+                               QToolButton, QHeaderView)
 from PySide6.QtGui import QIntValidator
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import Qt, Signal, QTimer
+
+
+def fast_populate_table(table, fill_fn):
+    """جدول QTableWidget را بدون افت سرعت O(N^2) پر می‌کند (ظاهر نهایی کاملاً یکسان).
+
+    در Qt وقتی QHeaderView.ResizeToContents روی جدولِ نمایان فعال باشد و جدول از قبل
+    سطر داشته باشد، هر فراخوانی setItem باعث اندازه‌گیری مجدد تمام سطرهای قبلی آن
+    ستون می‌شود. این تابع موقتاً نقاشی، سیگنال‌ها و ResizeToContents را متوقف و جدول
+    را خالی می‌کند، سطرها را می‌چیند و در پایان حالت ستون‌ها را یک‌بار بازمی‌گرداند.
+    """
+    header = table.horizontalHeader()
+    col_count = table.columnCount()
+    saved_modes = [header.sectionResizeMode(i) for i in range(col_count)]
+    was_updates = table.updatesEnabled()
+    was_blocked = table.signalsBlocked()
+    was_sorting = table.isSortingEnabled()
+
+    table.setUpdatesEnabled(False)
+    table.blockSignals(True)
+    if was_sorting:
+        table.setSortingEnabled(False)
+    try:
+        for i, mode in enumerate(saved_modes):
+            if mode == QHeaderView.ResizeToContents:
+                header.setSectionResizeMode(i, QHeaderView.Fixed)
+        table.clearSelection()
+        table.setRowCount(0)
+        fill_fn()
+    finally:
+        for i, mode in enumerate(saved_modes):
+            if mode == QHeaderView.ResizeToContents:
+                header.setSectionResizeMode(i, mode)
+        if was_sorting:
+            table.setSortingEnabled(True)
+        table.blockSignals(was_blocked)
+        table.setUpdatesEnabled(was_updates)
+
+
+def bind_debounced_search(line_edit: QLineEdit, callback, delay_ms: int = 150) -> QTimer:
+    """فراخوانی فیلتر جستجو با تأخیر کوتاه هنگام تایپ کاربر (برای جلوگیری از بازسازی جدول با هر کلید).
+
+    تغییرات برنامه‌نویسی (مثل setText یا clear) بلافاصله و بدون تأخیر اعمال می‌شوند.
+    """
+    timer = QTimer(line_edit)
+    timer.setSingleShot(True)
+    timer.timeout.connect(callback)
+    state = {"user_edited": False}
+
+    def _on_edited(*_):
+        state["user_edited"] = True
+        timer.start(delay_ms)
+
+    def _on_changed(*_):
+        if state["user_edited"]:
+            state["user_edited"] = False
+            return
+        timer.stop()
+        callback()
+
+    line_edit.textEdited.connect(_on_edited)
+    line_edit.textChanged.connect(_on_changed)
+    return timer
 
 
 class CountStepper(QWidget):

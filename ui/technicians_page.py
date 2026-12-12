@@ -3,17 +3,19 @@ from PySide6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QLabel, QLineE
                                QComboBox, QMessageBox, QAbstractItemView, QCheckBox)
 from PySide6.QtCore import Qt
 from sqlalchemy.orm import Session
+from database.connection import end_read_transaction
 from database.models import Technician, ServiceRecord, DEPARTMENTS
 
 class TechniciansPage(QWidget):
-    def __init__(self, db_session: Session, current_technician=None):
+    def __init__(self, db_session: Session, current_technician=None, defer_initial_load: bool = False):
         super().__init__()
         self.db = db_session
         self.current_technician = current_technician
         self.techs = []          # لیست کارشناسان متناظر با ردیف‌های جدول
         self.editing_id = None   # شناسه کارشناسی که در حال ویرایش است (None = افزودن جدید)
         self.setup_ui()
-        self.load_technicians()
+        if not defer_initial_load:
+            self.load_technicians()
 
     def setup_ui(self):
         layout = QVBoxLayout(self)
@@ -101,23 +103,28 @@ class TechniciansPage(QWidget):
         layout.addWidget(self.table)
 
     def load_technicians(self):
-        self.table.setRowCount(0)
-        self.techs = self.db.query(Technician).filter_by(is_active=True).all()
-        self.table.setRowCount(len(self.techs))
+        self.techs = self.db.query(Technician).populate_existing().filter_by(is_active=True).all()
+        end_read_transaction(self.db)
+        self.table.setUpdatesEnabled(False)
+        try:
+            self.table.setRowCount(0)
+            self.table.setRowCount(len(self.techs))
 
-        for row, t in enumerate(self.techs):
-            self.table.setItem(row, 0, QTableWidgetItem(str(t.id)))
-            self.table.setItem(row, 1, QTableWidgetItem(t.full_name))
-            self.table.setItem(row, 2, QTableWidgetItem(t.internal_extension or "-"))
-            self.table.setItem(row, 3, QTableWidgetItem(t.username))
-            self.table.setItem(row, 4, QTableWidgetItem("مدیر" if t.role == "Administrator" else "کارشناس"))
-            dept_label = {"BOTH": "هر دو بخش"}.get(t.department) or dict(DEPARTMENTS).get(t.department, "واحد IT")
-            self.table.setItem(row, 5, QTableWidgetItem(dept_label))
-            if t.role == "Administrator":
-                key_label = "✓ (مدیر)"
-            else:
-                key_label = "✓" if t.can_log_key_activities else "–"
-            self.table.setItem(row, 6, QTableWidgetItem(key_label))
+            for row, t in enumerate(self.techs):
+                self.table.setItem(row, 0, QTableWidgetItem(str(t.id)))
+                self.table.setItem(row, 1, QTableWidgetItem(t.full_name))
+                self.table.setItem(row, 2, QTableWidgetItem(t.internal_extension or "-"))
+                self.table.setItem(row, 3, QTableWidgetItem(t.username))
+                self.table.setItem(row, 4, QTableWidgetItem("مدیر" if t.role == "Administrator" else "کارشناس"))
+                dept_label = {"BOTH": "هر دو بخش"}.get(t.department) or dict(DEPARTMENTS).get(t.department, "واحد IT")
+                self.table.setItem(row, 5, QTableWidgetItem(dept_label))
+                if t.role == "Administrator":
+                    key_label = "✓ (مدیر)"
+                else:
+                    key_label = "✓" if t.can_log_key_activities else "–"
+                self.table.setItem(row, 6, QTableWidgetItem(key_label))
+        finally:
+            self.table.setUpdatesEnabled(True)
 
     def _on_key_toggled(self, checked):
         # تیکِ قفل‌شده‌ی مدیر، تیکِ واقعیِ کاربر را عوض نمی‌کند
@@ -197,7 +204,7 @@ class TechniciansPage(QWidget):
 
         if self.editing_id:
             # --- ویرایش ---
-            tech = self.db.get(Technician, self.editing_id)
+            tech = self.db.get(Technician, self.editing_id, populate_existing=True)
             if not tech:
                 return QMessageBox.warning(self, "خطا", "کارشناس یافت نشد.")
             name_changed = tech.full_name != name

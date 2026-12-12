@@ -17,8 +17,9 @@ from PySide6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QLabel, QLineE
 from PySide6.QtCore import Qt, QDate
 from ui.date_edit import JalaliDateEdit
 from utils import jalali
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, selectinload
 
+from database.connection import end_read_transaction
 from database.models import (Task, ServiceRecord, ServiceRecordTask, Employee,
                              DEPT_IT, DEPT_SITE, DEPT_LABELS)
 from ui.widgets import CountStepper
@@ -204,50 +205,62 @@ class DailyEntryPage(QWidget):
         self._build_task_tree()
         self._load_employee_completer()
         self._load_existing_record()
+        end_read_transaction(self.db)
 
     def _active_tasks(self):
         return (self.db.query(Task)
+                .populate_existing()
                 .filter(Task.is_active.is_(True), Task.department == self.department)
                 .order_by(Task.position, Task.id)
                 .all())
 
-    @staticmethod
-    def _ordered_children(parent_task):
-        active = [s for s in parent_task.sub_tasks if s.is_active]
-        return sorted(active, key=lambda t: ((t.position or 0), t.id))
-
     def _build_task_tree(self):
-        self.task_tree.clear()
-        self.count_widgets = {}
-        self.task_items = {}
-        self.note_widgets = {}
-        self.named_tasks = []
+        self.task_tree.setUpdatesEnabled(False)
+        try:
+            self.task_tree.clear()
+            self.count_widgets = {}
+            self.task_items = {}
+            self.note_widgets = {}
+            self.named_tasks = []
 
-        roots = [t for t in self._active_tasks() if t.parent_task_id is None]
-        for task in roots:
-            # در واحد IT خدمات نام‌دار به بخش جداگانه می‌روند؛ در واحد سایت همه تیکی‌اند
-            if task.requires_name and not self.use_checkboxes:
-                continue
-            item = QTreeWidgetItem(self.task_tree, [task.title, ""])
-            item.setData(0, Qt.UserRole, task.id)
-            self._attach_spin(item, task)          # سردسته‌ها هم قابل شمارش‌اند
-            self._add_branch(item, task)
-        self.task_tree.expandAll()
+            all_tasks = self._active_tasks()
+            by_id = {t.id: t for t in all_tasks}
+            children_map = {}
+            roots = []
+            for t in all_tasks:
+                if t.parent_task_id is None:
+                    roots.append(t)
+                else:
+                    children_map.setdefault(t.parent_task_id, []).append(t)
+            for kids in children_map.values():
+                kids.sort(key=lambda t: ((t.position or 0), t.id))
+
+            for task in roots:
+                # در واحد IT خدمات نام‌دار به بخش جداگانه می‌روند؛ در واحد سایت همه تیکی‌اند
+                if task.requires_name and not self.use_checkboxes:
+                    continue
+                item = QTreeWidgetItem(self.task_tree, [task.title, ""])
+                item.setData(0, Qt.UserRole, task.id)
+                self._attach_spin(item, task)          # سردسته‌ها هم قابل شمارش‌اند
+                self._add_branch(item, task, children_map)
+            self.task_tree.expandAll()
+        finally:
+            self.task_tree.setUpdatesEnabled(True)
 
         if self.use_checkboxes:
             self.named_tasks = []
         else:
-            self._refresh_named_task_list()
+            self._refresh_named_task_list(all_tasks, by_id)
 
-    def _add_branch(self, parent_item, parent_task):
-        for sub in self._ordered_children(parent_task):
+    def _add_branch(self, parent_item, parent_task, children_map):
+        for sub in children_map.get(parent_task.id, ()):
             if sub.requires_name and not self.use_checkboxes:
                 # خدمات نام‌دار در جدول سمت دیگر ثبت می‌شوند، نه در درخت شمارش
                 continue
             item = QTreeWidgetItem(parent_item, [sub.title, ""])
             item.setData(0, Qt.UserRole, sub.id)
             self._attach_spin(item, sub)           # هر خدمت (سردسته یا زیرمجموعه) تعداد دارد
-            self._add_branch(item, sub)
+            self._add_branch(item, sub, children_map)
 
     def _attach_spin(self, item, task):
         # در واحد سایت هر مورد یک تیک هم دارد (مثل قبل)
@@ -270,10 +283,14 @@ class DailyEntryPage(QWidget):
             self.task_tree.setItemWidget(item, 2, note)
             self.note_widgets[task.id] = note
 
-    def _refresh_named_task_list(self):
+    def _refresh_named_task_list(self, all_tasks=None, by_id=None):
+        if all_tasks is None:
+            all_tasks = self._active_tasks()
+        if by_id is None:
+            by_id = {t.id: t for t in all_tasks}
         # ترتیب بر اساس اولویت (position) که از _active_tasks می‌آید
-        self.named_tasks = [(t.id, self._full_title(t))
-                            for t in self._active_tasks() if t.requires_name]
+        self.named_tasks = [(t.id, self._full_title(t, by_id))
+                            for t in all_tasks if t.requires_name]
         if self.named_tasks:
             self.lbl_named_hint.setText(
                 "این خدمات در «مدیریت خدمات» با گزینه‌ی «نیاز به نام فرد» علامت خورده‌اند.")
@@ -282,23 +299,30 @@ class DailyEntryPage(QWidget):
                 "هنوز خدمتی با گزینه‌ی «نیاز به نام فرد» تعریف نشده است. "
                 "در تب «مدیریت خدمات» موارد ارتقا / اسمبل / نصب ویندوز را علامت بزنید.")
 
-    def _full_title(self, task):
+    def _full_title(self, task, by_id=None):
         parts = [task.title]
-        parent = task.parent
+        pid = task.parent_task_id
         guard = 0
-        while parent is not None and guard < 10:
+        while pid is not None and guard < 10:
+            parent = by_id.get(pid) if by_id is not None else task.parent
+            if parent is None:
+                parent = self.db.get(Task, pid)
+            if parent is None:
+                break
             parts.append(parent.title)
-            parent = parent.parent
+            pid = parent.parent_task_id
             guard += 1
         return " ← ".join(reversed(parts))
 
     def _load_employee_completer(self):
-        names = [e.full_name for e in self.db.query(Employee).filter_by(is_active=True).all()]
+        names = [e.full_name for e in self.db.query(Employee).populate_existing().filter_by(is_active=True).all()]
         self._employee_names = names
 
     # --------------------------------------------------- بارگذاری برگه‌ی روز
     def find_record(self, day):
         return (self.db.query(ServiceRecord)
+                .populate_existing()
+                .options(selectinload(ServiceRecord.tasks))
                 .filter(ServiceRecord.technician_id == self.technician.id,
                         ServiceRecord.department == self.department,
                         ServiceRecord.report_date == day)

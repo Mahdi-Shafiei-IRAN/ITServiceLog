@@ -7,6 +7,7 @@ from database.connection import init_db
 from database import config
 from ui.login_window import LoginWindow
 from ui.main_window import MainWindow
+from ui.async_worker import wait_for_active_workers
 from ui.theme import theme
 
 
@@ -59,6 +60,7 @@ def main():
                 break # خروج کامل از برنامه
         else:
             break
+    wait_for_active_workers()
 
 if __name__ == "__main__":
     # بکاپ زمان‌بندی‌شده (Task Scheduler): بدون باز کردن پنجره‌ی برنامه

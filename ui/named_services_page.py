@@ -15,11 +15,14 @@ from PySide6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QLabel, QLineE
 from PySide6.QtCore import Qt, QDate
 from ui.date_edit import JalaliDateEdit
 from utils import jalali
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, selectinload, joinedload
 
+from database.connection import SessionLocal, end_read_transaction
 from database.models import ServiceRecord, ServiceRecordTask, Technician
 from reports import summary
+from ui.async_worker import AsyncTaskRunner, is_network_session, run_excel_export
 from ui.record_edit_dialog import EditServiceRecordDialog
+from ui.widgets import fast_populate_table, bind_debounced_search
 
 _PERIODS = [
     ("همه‌ی زمان‌ها", "all"), ("امروز", "today"), ("دیروز", "yesterday"),
@@ -34,15 +37,18 @@ def _week_start(d):
 
 
 class NamedServicesPage(QWidget):
-    def __init__(self, db_session: Session, technician=None, admin=False, parent=None):
+    def __init__(self, db_session: Session, technician=None, admin=False, parent=None,
+                 defer_initial_load: bool = False):
         super().__init__(parent)
         self.db = db_session
         self.technician = technician
         self.admin = admin
+        self._runner = AsyncTaskRunner(self)
         self.all_lines = []
         self.shown = []
         self.setup_ui()
-        self.load_data()
+        if not defer_initial_load:
+            self.load_data()
 
     # ------------------------------------------------------------------ UI
     def setup_ui(self):
@@ -58,7 +64,7 @@ class NamedServicesPage(QWidget):
         bar = QHBoxLayout()
         self.txt_search = QLineEdit()
         self.txt_search.setPlaceholderText("جستجو در خدمت، نام فرد، سیستم، توضیح...")
-        self.txt_search.textChanged.connect(self.apply_filters)
+        bind_debounced_search(self.txt_search, self.apply_filters)
         bar.addWidget(QLabel("جستجو:"))
         bar.addWidget(self.txt_search, 2)
 
@@ -137,30 +143,68 @@ class NamedServicesPage(QWidget):
         layout.addWidget(self.lbl_status)
 
     # ------------------------------------------------------------ داده‌ها
-    def load_data(self):
+    @staticmethod
+    def _fetch_from_db(db: Session, admin: bool, tech_id):
+        techs = []
+        if admin:
+            techs = [(t.full_name, t.id)
+                     for t in db.query(Technician).populate_existing().filter_by(is_active=True).all()]
+        q = (db.query(ServiceRecordTask)
+             .populate_existing()
+             .options(
+                 joinedload(ServiceRecordTask.task),
+                 joinedload(ServiceRecordTask.record).joinedload(ServiceRecord.technician),
+                 joinedload(ServiceRecordTask.record)
+                 .selectinload(ServiceRecord.tasks)
+                 .joinedload(ServiceRecordTask.task),
+             )
+             .join(ServiceRecord, ServiceRecord.id == ServiceRecordTask.service_record_id)
+             .filter(ServiceRecordTask.person_name.isnot(None),
+                     ServiceRecordTask.person_name != ""))
+        if not admin and tech_id is not None:
+            q = q.filter(ServiceRecord.technician_id == tech_id)
+        lines = q.all()
+        lines.sort(key=lambda l: (summary.record_date(l.record) or datetime.min.date(), l.id),
+                   reverse=True)
+        return techs, lines
+
+    def _apply_loaded(self, payload):
+        techs, lines = payload
         if self.admin and self.cmb_tech is not None:
             self.cmb_tech.blockSignals(True)
             current = self.cmb_tech.currentData()
             self.cmb_tech.clear()
             self.cmb_tech.addItem("همه کارشناسان", None)
-            for t in self.db.query(Technician).filter_by(is_active=True).all():
-                self.cmb_tech.addItem(t.full_name, t.id)
+            for full_name, tid in techs:
+                self.cmb_tech.addItem(full_name, tid)
             idx = self.cmb_tech.findData(current)
             if idx >= 0:
                 self.cmb_tech.setCurrentIndex(idx)
             self.cmb_tech.blockSignals(False)
-
-        q = (self.db.query(ServiceRecordTask)
-             .join(ServiceRecord, ServiceRecord.id == ServiceRecordTask.service_record_id)
-             .filter(ServiceRecordTask.person_name.isnot(None),
-                     ServiceRecordTask.person_name != ""))
-        if not self.admin and self.technician is not None:
-            q = q.filter(ServiceRecord.technician_id == self.technician.id)
-        lines = q.all()
-        lines.sort(key=lambda l: (summary.record_date(l.record) or datetime.min.date(), l.id),
-                   reverse=True)
         self.all_lines = lines
         self.apply_filters()
+
+    def load_data(self):
+        tech_id = self.technician.id if self.technician is not None else None
+        admin = self.admin
+        if is_network_session(self.db):
+            def _bg():
+                with SessionLocal() as worker_db:
+                    result = self._fetch_from_db(worker_db, admin, tech_id)
+                    worker_db.expunge_all()
+                    return result
+
+            self._runner.run(
+                _bg,
+                self._apply_loaded,
+                on_error=lambda msg: QMessageBox.warning(
+                    self, "خطای اتصال", f"دریافت خدمات نام‌دار ممکن نشد:\n{msg}"),
+            )
+            return
+
+        payload = self._fetch_from_db(self.db, admin, tech_id)
+        end_read_transaction(self.db)
+        self._apply_loaded(payload)
 
     def _period_changed(self):
         is_custom = self.cmb_period.currentData() == "custom"
@@ -222,25 +266,29 @@ class NamedServicesPage(QWidget):
 
     def _fill(self):
         self.chk_all.blockSignals(True); self.chk_all.setChecked(False); self.chk_all.blockSignals(False)
-        self.table.setRowCount(len(self.shown))
-        for row, line in enumerate(self.shown):
-            rec = line.record
-            chk = QTableWidgetItem()
-            chk.setFlags(Qt.ItemIsUserCheckable | Qt.ItemIsEnabled | Qt.ItemIsSelectable)
-            chk.setCheckState(Qt.Unchecked)
-            chk.setTextAlignment(Qt.AlignCenter)
-            self.table.setItem(row, 0, chk)
 
-            vals = [str(row + 1), summary.date_text(rec) if rec else "-"]
-            if self.admin:
-                vals.append((rec.technician_name_snapshot if rec else None) or "-")
-            vals += [line.task.title if line.task else "-", line.person_name or "-",
-                     line.person_extension or "-", line.system_name or "-", line.note or "-"]
-            for col, val in enumerate(vals, start=1):
-                item = QTableWidgetItem(val)
-                last = (col == len(vals))
-                item.setTextAlignment((Qt.AlignRight if last else Qt.AlignCenter) | Qt.AlignVCenter)
-                self.table.setItem(row, col, item)
+        def _populate():
+            self.table.setRowCount(len(self.shown))
+            for row, line in enumerate(self.shown):
+                rec = line.record
+                chk = QTableWidgetItem()
+                chk.setFlags(Qt.ItemIsUserCheckable | Qt.ItemIsEnabled | Qt.ItemIsSelectable)
+                chk.setCheckState(Qt.Unchecked)
+                chk.setTextAlignment(Qt.AlignCenter)
+                self.table.setItem(row, 0, chk)
+
+                vals = [str(row + 1), summary.date_text(rec) if rec else "-"]
+                if self.admin:
+                    vals.append((rec.technician_name_snapshot if rec else None) or "-")
+                vals += [line.task.title if line.task else "-", line.person_name or "-",
+                         line.person_extension or "-", line.system_name or "-", line.note or "-"]
+                for col, val in enumerate(vals, start=1):
+                    item = QTableWidgetItem(val)
+                    last = (col == len(vals))
+                    item.setTextAlignment((Qt.AlignRight if last else Qt.AlignCenter) | Qt.AlignVCenter)
+                    self.table.setItem(row, col, item)
+
+        fast_populate_table(self.table, _populate)
         self.lbl_status.setText(f"تعداد خدمات نام‌دار: {len(self.shown)} | دابل‌کلیک برای ویرایش روز.")
 
     # ------------------------------------------------------------ انتخاب
@@ -285,8 +333,10 @@ class NamedServicesPage(QWidget):
             QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
         if confirm != QMessageBox.Yes:
             return
-        for line in targets:
-            self.db.delete(line)
+        ids = [line.id for line in targets if line.id is not None]
+        if ids:
+            self.db.query(ServiceRecordTask).filter(
+                ServiceRecordTask.id.in_(ids)).delete(synchronize_session=False)
         self.db.commit()
         QMessageBox.information(self, "موفق", f"{len(targets)} مورد حذف شد.")
         self.load_data()
@@ -310,10 +360,10 @@ class NamedServicesPage(QWidget):
         if not filepath:
             return
         from reports.excel_exporter import export_named_services_to_excel
-        try:
-            export_named_services_to_excel(
-                filepath, lines,
-                technician=self.technician if not self.admin else None)
-            QMessageBox.information(self, "موفق", f"فایل اکسل ذخیره شد:\n{filepath}")
-        except Exception as e:
-            QMessageBox.critical(self, "خطا", f"خطا در ایجاد فایل اکسل:\n{str(e)}")
+        lines_snap = list(lines)
+        tech = self.technician if not self.admin else None
+        run_excel_export(
+            self,
+            lambda: export_named_services_to_excel(filepath, lines_snap, technician=tech),
+            f"فایل اکسل ذخیره شد:\n{filepath}",
+        )

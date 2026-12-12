@@ -14,6 +14,7 @@ from PySide6.QtWidgets import QApplication, QMessageBox, QProgressDialog
 
 from database.connection import engine
 from services import update_service
+from ui.async_worker import FunctionWorker
 
 FIRST_CHECK_MS = 4000
 CHECK_INTERVAL_MS = 2 * 60 * 60 * 1000
@@ -44,13 +45,32 @@ class UpdateChecker(QObject):
         self.window = window
         self._dismissed = set()   # نسخه‌هایی که کاربر «بعداً» زده (تا پایان همین اجرا)
         self._busy = False
+        self._checking = False
         self._worker = None
         if not getattr(sys, "frozen", False):
             return
-        QTimer.singleShot(FIRST_CHECK_MS, self.check)
+        QTimer.singleShot(FIRST_CHECK_MS, self.check_async)
         self._timer = QTimer(self)
-        self._timer.timeout.connect(self.check)
+        self._timer.timeout.connect(self.check_async)
         self._timer.start(CHECK_INTERVAL_MS)
+
+    def check_async(self):
+        """بررسی نسخه‌ی جدید در ترد پس‌زمینه تا رابط کاربری هنگام کندی سرور قفل نشود."""
+        if self._busy or self._checking:
+            return
+        self._checking = True
+        worker = FunctionWorker(lambda: update_service.newer_release(engine))
+
+        def _on_done(rel):
+            self._checking = False
+            self._handle_release(rel)
+
+        def _on_fail(_msg):
+            self._checking = False
+
+        worker.finished.connect(_on_done)
+        worker.failed.connect(_on_fail)
+        worker.start()
 
     def check(self):
         if self._busy:
@@ -59,7 +79,10 @@ class UpdateChecker(QObject):
             rel = update_service.newer_release(engine)
         except Exception:
             return  # سرور در دسترس نیست؛ دفعه‌ی بعد
-        if not rel or rel["version"] in self._dismissed:
+        self._handle_release(rel)
+
+    def _handle_release(self, rel):
+        if self._busy or not rel or rel["version"] in self._dismissed:
             return
         self._busy = True
         try:

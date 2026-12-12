@@ -1,9 +1,10 @@
 """دیالوگ ویرایش یک برگه‌ی گزارش روزانه (استفاده مشترک مدیر و کارشناس)."""
 from PySide6.QtWidgets import QDialog, QVBoxLayout, QHBoxLayout, QLabel, QPushButton, QMessageBox
 from PySide6.QtCore import Qt, QDate
+from sqlalchemy import inspect as sa_inspect
 from sqlalchemy.orm import Session
 
-from database.models import ServiceRecord, DEPT_LABELS
+from database.models import ServiceRecord, Technician, DEPT_LABELS
 from ui.daily_entry_page import DailyEntryPage
 
 
@@ -13,7 +14,10 @@ class EditServiceRecordDialog(QDialog):
     def __init__(self, db: Session, record: ServiceRecord, parent=None):
         super().__init__(parent)
         self.db = db
+        if record is not None and sa_inspect(record).detached and record.id is not None:
+            record = db.get(ServiceRecord, record.id, populate_existing=True) or db.merge(record)
         self.record = record
+        technician = record.technician or db.get(Technician, record.technician_id)
         dept_label = DEPT_LABELS.get(record.department, record.department or "")
         self.setWindowTitle(f"ویرایش گزارش روزانه #{record.id} — {dept_label}")
         self.setLayoutDirection(Qt.RightToLeft)
@@ -29,7 +33,7 @@ class EditServiceRecordDialog(QDialog):
         header.setContentsMargins(20, 12, 20, 0)
         layout.addWidget(header)
 
-        self.page = DailyEntryPage(db, record.technician, record.department, self)
+        self.page = DailyEntryPage(db, technician, record.department, self)
         if record.report_date:
             self.page.date_edit.setDate(QDate(record.report_date.year,
                                               record.report_date.month,

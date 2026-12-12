@@ -1,7 +1,7 @@
-from PySide6.QtWidgets import (QMainWindow, QTabWidget, QVBoxLayout, QHBoxLayout,
+from PySide6.QtWidgets import (QApplication, QMainWindow, QTabWidget, QVBoxLayout, QHBoxLayout,
                                QWidget, QPushButton)
 from PySide6.QtCore import Qt
-from database.connection import SessionLocal
+from database.connection import SessionLocal, end_read_transaction
 from ui.daily_entry_page import DailyEntryPage
 from ui.site_page import SitePage
 from ui.site_reports_page import SiteReportsPage
@@ -25,11 +25,13 @@ class MainWindow(QMainWindow):
         self.db_session = SessionLocal()
         self.wants_logout = False # فلگ برای خروج از حساب
         self._dash_index = None   # ایندکس تب داشبورد (برای ساخت تنبل)
+        self._dash_host = None
         self.tab_dashboard = None
         
         self.setWindowTitle(f"IT Service Log - کاربر: {self.technician.full_name} ({self.technician.role})")
         self.setMinimumSize(1100, 768)
         self.setup_ui()
+        end_read_transaction(self.db_session)
         self.updater = UpdateChecker(self)  # اعلان نسخه‌ی جدید (فقط نسخه‌ی نصب‌شده)
 
     def setup_ui(self):
@@ -72,7 +74,8 @@ class MainWindow(QMainWindow):
 
         # --- کارهای شاخص من: مدیرها همیشه؛ بقیه با تیکِ «ثبت کارهای شاخص» ---
         if self.technician.can_use_key_activities():
-            self.tab_key_activities = KeyActivitiesPage(self.db_session, self.technician)
+            self.tab_key_activities = KeyActivitiesPage(
+                self.db_session, self.technician, defer_initial_load=True)
             self.tabs.addTab(self.tab_key_activities, "کارهای شاخص من")
 
         # --- «گزارش‌های من»: یک تب با تب‌های داخلی (IT / سایت / نام‌دار) ---
@@ -82,15 +85,16 @@ class MainWindow(QMainWindow):
 
         my_children = []
         if has_it:
-            self.tab_my_reports = MyReportsPage(self.db_session, self.technician)
+            self.tab_my_reports = MyReportsPage(
+                self.db_session, self.technician, defer_initial_load=True)
             my_children.append(("IT", self.tab_my_reports))
         if has_site:
-            self.tab_my_site = SiteReportsPage(self.db_session, technician=self.technician,
-                                               admin=False)
+            self.tab_my_site = SiteReportsPage(
+                self.db_session, technician=self.technician, admin=False, defer_initial_load=True)
             my_children.append(("سایت", self.tab_my_site))
         if has_it:
-            self.tab_my_named = NamedServicesPage(self.db_session,
-                                                  technician=self.technician, admin=False)
+            self.tab_my_named = NamedServicesPage(
+                self.db_session, technician=self.technician, admin=False, defer_initial_load=True)
             my_children.append(("نام‌دار", self.tab_my_named))
         if my_children:
             self.tab_my = ReportTabs(my_children)
@@ -100,7 +104,8 @@ class MainWindow(QMainWindow):
         if self.technician.role == "Administrator":
             # گزارشات کلی IT با دو تب داخلی: تعدادی و نام‌دار
             self.tab_admin_reports = AdminReportsPage(self.db_session)
-            self.tab_admin_named = NamedServicesPage(self.db_session, technician=None, admin=True)
+            self.tab_admin_named = NamedServicesPage(
+                self.db_session, technician=None, admin=True, defer_initial_load=True)
             self.tab_admin_it = ReportTabs([
                 ("تعدادی", self.tab_admin_reports),
                 ("نام‌دار", self.tab_admin_named),
@@ -108,19 +113,25 @@ class MainWindow(QMainWindow):
             self.tabs.addTab(self.tab_admin_it, "گزارشات کلی IT")
 
             # گزارشات کلی واحد سایت (خودش دو تب داخلی روزانه/پایش دارد)
-            self.tab_admin_site = SiteReportsPage(self.db_session, technician=None, admin=True)
+            self.tab_admin_site = SiteReportsPage(
+                self.db_session, technician=None, admin=True, defer_initial_load=True)
             self.tabs.addTab(self.tab_admin_site, "گزارشات کلی واحد سایت")
 
             # گزارش کلی کارهای شاخص: همه‌ی کاربران، فقط‌خواندنی
-            self.tab_admin_key = KeyActivitiesPage(self.db_session, self.technician, admin=True)
+            self.tab_admin_key = KeyActivitiesPage(
+                self.db_session, self.technician, admin=True, defer_initial_load=True)
             self.tabs.addTab(self.tab_admin_key, "گزارش کلی کارهای شاخص")
 
-            # داشبورد تنبل: یک جای‌گیرنده می‌گذاریم و نمودارها را فقط هنگام اولین باز شدن می‌سازیم
+            # داشبورد تنبل: یک ظرف ثابت می‌گذاریم و نمودارها را فقط در اولین باز شدن می‌سازیم
             self.tab_dashboard = None
-            self._dash_index = self.tabs.addTab(QWidget(), "داشبورد مدیریت")
-            self.tab_tasks = TasksPage(self.db_session)
+            self._dash_host = QWidget()
+            dash_layout = QVBoxLayout(self._dash_host)
+            dash_layout.setContentsMargins(0, 0, 0, 0)
+            self._dash_index = self.tabs.addTab(self._dash_host, "داشبورد مدیریت")
+            self.tab_tasks = TasksPage(self.db_session, defer_initial_load=True)
             self.tabs.addTab(self.tab_tasks, "مدیریت خدمات")
-            self.tab_technicians = TechniciansPage(self.db_session, self.technician)
+            self.tab_technicians = TechniciansPage(
+                self.db_session, self.technician, defer_initial_load=True)
             self.tabs.addTab(self.tab_technicians, "مدیریت کاربران IT")
 
         layout.addWidget(self.tabs)
@@ -129,14 +140,26 @@ class MainWindow(QMainWindow):
         self.wants_logout = True
         self.close() # پنجره را می‌بندد تا فایل main.py لاگین را دوباره باز کند
 
+    def closeEvent(self, event):
+        try:
+            self.db_session.close()
+        except Exception:
+            pass
+        super().closeEvent(event)
+
     def on_tab_changed(self, index):
-        # ساخت تنبل داشبورد در اولین باز شدن (تا matplotlib در استارتاپ لود نشود)
-        if index == self._dash_index and self.tab_dashboard is None:
-            from ui.dashboard_page import DashboardPage
-            self.tab_dashboard = DashboardPage(self.db_session)
-            self.tabs.removeTab(self._dash_index)
-            self.tabs.insertTab(self._dash_index, self.tab_dashboard, "داشبورد مدیریت")
-            self.tabs.setCurrentIndex(self._dash_index)
+        # ساخت تنبل داشبورد در اولین باز شدن بدون removeTab/insertTab (جلوگیری از دوبار اجرا شدن)
+        if index == self._dash_index:
+            if self.tab_dashboard is None:
+                QApplication.setOverrideCursor(Qt.WaitCursor)
+                try:
+                    from ui.dashboard_page import DashboardPage
+                    self.tab_dashboard = DashboardPage(self.db_session)
+                    self._dash_host.layout().addWidget(self.tab_dashboard)
+                finally:
+                    QApplication.restoreOverrideCursor()
+            else:
+                self.tab_dashboard.refresh_dashboard()
             return
 
         current_widget = self.tabs.widget(index)

@@ -4,6 +4,7 @@ from PySide6.QtWidgets import (QDialog, QVBoxLayout, QHBoxLayout, QFormLayout, Q
 from PySide6.QtGui import QIntValidator
 from PySide6.QtCore import Qt, QDate
 from ui.date_edit import JalaliDateEdit
+from sqlalchemy import inspect as sa_inspect
 from sqlalchemy.orm import Session
 
 
@@ -93,13 +94,17 @@ class SiteRowEditDialog(QDialog):
         return text
 
     def _save(self):
-        self.row.report_date = self.date_edit.date().toPython()
+        target = self.row
+        if sa_inspect(target).detached:
+            target = self.db.merge(target)
+        target.report_date = self.date_edit.date().toPython()
         for col in self.columns:
-            setattr(self.row, col["key"], self._value(col))
+            setattr(target, col["key"], self._value(col))
         try:
             self.db.commit()
         except Exception as e:
             self.db.rollback()
             QMessageBox.critical(self, "خطا", f"ذخیره نشد:\n{e}")
             return
+        self.row = target
         self.accept()

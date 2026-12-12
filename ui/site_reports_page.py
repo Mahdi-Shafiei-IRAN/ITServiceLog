@@ -17,10 +17,13 @@ from ui.date_edit import JalaliDateEdit
 from utils import jalali
 from sqlalchemy.orm import Session
 
+from database.connection import SessionLocal, end_read_transaction
 from database.models import (SiteDailyActivity, SiteNetworkStat, Technician,
                              SITE_PLATFORMS)
+from ui.async_worker import AsyncTaskRunner, is_network_session, run_excel_export
 from ui.site_page import DAILY_COLUMNS, NETWORK_COLUMNS
 from ui.site_row_edit_dialog import SiteRowEditDialog
+from ui.widgets import fast_populate_table, bind_debounced_search
 
 _PERIODS = [
     ("همه‌ی زمان‌ها", "all"), ("امروز", "today"), ("دیروز", "yesterday"),
@@ -35,17 +38,20 @@ def _week_start(d):
 
 
 class SiteReportsPage(QWidget):
-    def __init__(self, db_session: Session, technician=None, admin=False, parent=None):
+    def __init__(self, db_session: Session, technician=None, admin=False, parent=None,
+                 defer_initial_load: bool = False):
         super().__init__(parent)
         self.db = db_session
         self.technician = technician
         self.admin = admin
+        self._runner = AsyncTaskRunner(self)
         self.daily_all = []
         self.net_all = []
         self.daily_shown = []
         self.net_shown = []
         self.setup_ui()
-        self.load_data()
+        if not defer_initial_load:
+            self.load_data()
 
     # ------------------------------------------------------------------ UI
     def setup_ui(self):
@@ -60,7 +66,7 @@ class SiteReportsPage(QWidget):
         bar = QHBoxLayout()
         self.txt_search = QLineEdit()
         self.txt_search.setPlaceholderText("جستجو در بستر، شرح، وضعیت، توضیحات...")
-        self.txt_search.textChanged.connect(self.apply_filters)
+        bind_debounced_search(self.txt_search, self.apply_filters)
         bar.addWidget(QLabel("جستجو:"))
         bar.addWidget(self.txt_search, 2)
 
@@ -169,29 +175,61 @@ class SiteReportsPage(QWidget):
                        "استوری", "رشد", "وضعیت صفحه", "توضیحات"]
 
     # ------------------------------------------------------------ داده‌ها
-    def load_data(self):
+    @staticmethod
+    def _fetch_from_db(db: Session, admin: bool, tech_id):
+        techs = []
+        if admin:
+            techs = [(t.full_name, t.id)
+                     for t in db.query(Technician).populate_existing().filter_by(is_active=True).all()]
+        dq = db.query(SiteDailyActivity).populate_existing()
+        nq = db.query(SiteNetworkStat).populate_existing()
+        if not admin and tech_id is not None:
+            dq = dq.filter(SiteDailyActivity.technician_id == tech_id)
+            nq = nq.filter(SiteNetworkStat.technician_id == tech_id)
+        daily_rows = dq.order_by(SiteDailyActivity.report_date.desc(),
+                                 SiteDailyActivity.id.desc()).all()
+        net_rows = nq.order_by(SiteNetworkStat.report_date.desc(),
+                               SiteNetworkStat.id.desc()).all()
+        return techs, daily_rows, net_rows
+
+    def _apply_loaded(self, payload):
+        techs, daily_rows, net_rows = payload
         if self.admin and self.cmb_tech is not None:
             self.cmb_tech.blockSignals(True)
             current = self.cmb_tech.currentData()
             self.cmb_tech.clear()
             self.cmb_tech.addItem("همه کارشناسان", None)
-            for t in self.db.query(Technician).filter_by(is_active=True).all():
-                self.cmb_tech.addItem(t.full_name, t.id)
+            for full_name, tid in techs:
+                self.cmb_tech.addItem(full_name, tid)
             idx = self.cmb_tech.findData(current)
             if idx >= 0:
                 self.cmb_tech.setCurrentIndex(idx)
             self.cmb_tech.blockSignals(False)
-
-        dq = self.db.query(SiteDailyActivity)
-        nq = self.db.query(SiteNetworkStat)
-        if not self.admin and self.technician is not None:
-            dq = dq.filter(SiteDailyActivity.technician_id == self.technician.id)
-            nq = nq.filter(SiteNetworkStat.technician_id == self.technician.id)
-        self.daily_all = dq.order_by(SiteDailyActivity.report_date.desc(),
-                                     SiteDailyActivity.id.desc()).all()
-        self.net_all = nq.order_by(SiteNetworkStat.report_date.desc(),
-                                   SiteNetworkStat.id.desc()).all()
+        self.daily_all = daily_rows
+        self.net_all = net_rows
         self.apply_filters()
+
+    def load_data(self):
+        tech_id = self.technician.id if self.technician is not None else None
+        admin = self.admin
+        if is_network_session(self.db):
+            def _bg():
+                with SessionLocal() as worker_db:
+                    result = self._fetch_from_db(worker_db, admin, tech_id)
+                    worker_db.expunge_all()
+                    return result
+
+            self._runner.run(
+                _bg,
+                self._apply_loaded,
+                on_error=lambda msg: QMessageBox.warning(
+                    self, "خطای اتصال", f"دریافت گزارش‌های سایت ممکن نشد:\n{msg}"),
+            )
+            return
+
+        payload = self._fetch_from_db(self.db, admin, tech_id)
+        end_read_transaction(self.db)
+        self._apply_loaded(payload)
 
     def _period_changed(self):
         is_custom = self.cmb_period.currentData() == "custom"
@@ -285,25 +323,33 @@ class SiteReportsPage(QWidget):
 
     def _fill_daily(self):
         t = self.tbl_daily
-        t.setRowCount(len(self.daily_shown))
-        for row, r in enumerate(self.daily_shown):
-            vals = [row + 1, self._dt(r.report_date)]
-            if self.admin:
-                vals.append(r.technician_name_snapshot or "-")
-            vals += [r.platform, r.activity_type, r.description, r.status, r.note]
-            self._set_row(t, row, vals)
+
+        def _populate():
+            t.setRowCount(len(self.daily_shown))
+            for row, r in enumerate(self.daily_shown):
+                vals = [row + 1, self._dt(r.report_date)]
+                if self.admin:
+                    vals.append(r.technician_name_snapshot or "-")
+                vals += [r.platform, r.activity_type, r.description, r.status, r.note]
+                self._set_row(t, row, vals)
+
+        fast_populate_table(t, _populate)
         self.lbl_daily.setText(f"تعداد ردیف‌های گزارش روزانه: {len(self.daily_shown)}")
 
     def _fill_net(self):
         t = self.tbl_net
-        t.setRowCount(len(self.net_shown))
-        for row, r in enumerate(self.net_shown):
-            vals = [row + 1, self._dt(r.report_date)]
-            if self.admin:
-                vals.append(r.technician_name_snapshot or "-")
-            vals += [r.platform, r.followers, r.impressions, r.engagement,
-                     r.posts, r.stories, r.growth, r.page_status, r.note]
-            self._set_row(t, row, vals)
+
+        def _populate():
+            t.setRowCount(len(self.net_shown))
+            for row, r in enumerate(self.net_shown):
+                vals = [row + 1, self._dt(r.report_date)]
+                if self.admin:
+                    vals.append(r.technician_name_snapshot or "-")
+                vals += [r.platform, r.followers, r.impressions, r.engagement,
+                         r.posts, r.stories, r.growth, r.page_status, r.note]
+                self._set_row(t, row, vals)
+
+        fast_populate_table(t, _populate)
         self.lbl_net.setText(f"تعداد ردیف‌های پایش شبکه‌ها: {len(self.net_shown)}")
 
     # ------------------------------------------------------------ تبِ فعال
@@ -353,8 +399,10 @@ class SiteReportsPage(QWidget):
             QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
         if confirm != QMessageBox.Yes:
             return
-        for r in targets:
-            self.db.delete(r)
+        model = type(targets[0])
+        ids = [r.id for r in targets if r.id is not None]
+        if ids:
+            self.db.query(model).filter(model.id.in_(ids)).delete(synchronize_session=False)
         self.db.commit()
         QMessageBox.information(self, "موفق", f"{len(targets)} ردیف حذف شد.")
         self.load_data()
@@ -381,9 +429,11 @@ class SiteReportsPage(QWidget):
         if not filepath:
             return
         from reports.site_excel_exporter import export_site_to_excel
-        try:
-            export_site_to_excel(filepath, daily_rows, net_rows,
-                                 technician=self.technician if not self.admin else None)
-            QMessageBox.information(self, "موفق", f"فایل اکسل ذخیره شد:\n{filepath}")
-        except Exception as e:
-            QMessageBox.critical(self, "خطا", f"خطا در ایجاد فایل اکسل:\n{str(e)}")
+        daily_snap = list(daily_rows)
+        net_snap = list(net_rows)
+        tech = self.technician if not self.admin else None
+        run_excel_export(
+            self,
+            lambda: export_site_to_excel(filepath, daily_snap, net_snap, technician=tech),
+            f"فایل اکسل ذخیره شد:\n{filepath}",
+        )

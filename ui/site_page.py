@@ -17,6 +17,7 @@ from ui.date_edit import JalaliDateEdit
 from utils import jalali
 from sqlalchemy.orm import Session
 
+from database.connection import end_read_transaction
 from database.models import (SiteDailyActivity, SiteNetworkStat,
                              SITE_PLATFORMS, SITE_ACTIVITY_TYPES,
                              SITE_STATUSES, SITE_PAGE_STATUSES)
@@ -217,6 +218,7 @@ class SheetEditor(QWidget):
 
     def _query_rows(self, day):
         return (self.db.query(self.model)
+                .populate_existing()
                 .filter(self.model.technician_id == self.technician.id,
                         self.model.report_date == day)
                 .order_by(self.model.id)
@@ -225,16 +227,21 @@ class SheetEditor(QWidget):
     def load_data(self):
         day = self.selected_date()
         rows = self._query_rows(day)
-        self.table.setRowCount(0)
-        for r in rows:
-            self.add_row(r)
-        if not rows:
-            self.add_row()  # یک ردیف خالیِ آماده‌ی ورود
-            self.lbl_state.setText("برای این تاریخ هنوز گزارشی ثبت نشده است — یک برگه‌ی جدید.")
-        else:
-            self.lbl_state.setText(
-                f"{len(rows)} ردیفِ ثبت‌شده‌ی این روز بارگذاری شد؛ "
-                "می‌توانید ویرایش کنید و دوباره ذخیره بزنید.")
+        end_read_transaction(self.db)
+        self.table.setUpdatesEnabled(False)
+        try:
+            self.table.setRowCount(0)
+            for r in rows:
+                self.add_row(r)
+            if not rows:
+                self.add_row()  # یک ردیف خالیِ آماده‌ی ورود
+                self.lbl_state.setText("برای این تاریخ هنوز گزارشی ثبت نشده است — یک برگه‌ی جدید.")
+            else:
+                self.lbl_state.setText(
+                    f"{len(rows)} ردیفِ ثبت‌شده‌ی این روز بارگذاری شد؛ "
+                    "می‌توانید ویرایش کنید و دوباره ذخیره بزنید.")
+        finally:
+            self.table.setUpdatesEnabled(True)
 
     def _collect(self):
         """ردیف‌های پرشده را جمع می‌کند و در صورت نقص، خطا برمی‌گرداند.

@@ -13,8 +13,10 @@ from sqlalchemy import func
 from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg as FigureCanvas
 from matplotlib.figure import Figure
 
+from database.connection import SessionLocal, end_read_transaction
 from database.models import (ServiceRecord, ServiceRecordTask, Task, Technician,
                              SiteDailyActivity, DEPT_IT, DEPT_SITE)
+from ui.async_worker import AsyncTaskRunner, is_network_session
 from ui.theme import theme
 
 
@@ -51,9 +53,24 @@ class DashboardPage(QWidget):
     def __init__(self, db_session: Session):
         super().__init__()
         self.db = db_session
+        self._runner = AsyncTaskRunner(self)
+        self._last_stats = None
         self.setup_ui()
         self.refresh_dashboard()
-        theme.changed.connect(self.refresh_dashboard)
+        theme.changed.connect(self._on_theme_changed)
+        self.destroyed.connect(self._disconnect_theme)
+
+    def _disconnect_theme(self, *_):
+        try:
+            theme.changed.disconnect(self._on_theme_changed)
+        except Exception:
+            pass
+
+    def _on_theme_changed(self, *_):
+        if self._last_stats is not None:
+            self._render_dashboard(self._last_stats)
+        else:
+            self.refresh_dashboard()
 
     # --------------------------------------------------------------- UI
     def setup_ui(self):
@@ -145,8 +162,8 @@ class DashboardPage(QWidget):
         self.date_from.setEnabled(is_custom); self.date_to.setEnabled(is_custom)
         self.refresh_dashboard()
 
-    def _chart_range(self):
-        key = self.cmb_period.currentData()
+    @staticmethod
+    def _compute_range(db: Session, key: str, custom_from: date, custom_to: date):
         today = date.today()
         if key == "last7":
             start, end = today - timedelta(days=6), today
@@ -159,10 +176,10 @@ class DashboardPage(QWidget):
         elif key == "last90":
             start, end = today - timedelta(days=89), today
         elif key == "custom":
-            start = self.date_from.date().toPython(); end = self.date_to.date().toPython()
+            start, end = custom_from, custom_to
         elif key == "all":
-            first = self.db.query(func.min(ServiceRecord.report_date)).scalar()
-            first_site = self.db.query(func.min(SiteDailyActivity.report_date)).scalar()
+            first = db.query(func.min(ServiceRecord.report_date)).scalar()
+            first_site = db.query(func.min(SiteDailyActivity.report_date)).scalar()
             candidates = [d for d in (first, first_site) if d]
             start = min(candidates) if candidates else today - timedelta(days=29)
             end = today
@@ -174,49 +191,137 @@ class DashboardPage(QWidget):
             start = end - timedelta(days=180)
         return start, end
 
-    # --------------------------------------------------------- کوئری‌ها
-    def _it_records(self, q):
+    @staticmethod
+    def _it_filter(q):
         """فقط رکوردهای واحد IT (رکوردهای قدیمیِ سایت کنار گذاشته می‌شوند)."""
         return q.filter(func.coalesce(ServiceRecord.department, DEPT_IT) != DEPT_SITE)
 
-    def _it_qty(self, start, end, named=None):
-        q = (self.db.query(func.sum(ServiceRecordTask.quantity))
-             .join(ServiceRecord, ServiceRecord.id == ServiceRecordTask.service_record_id)
-             .filter(ServiceRecord.report_date >= start, ServiceRecord.report_date <= end))
-        q = self._it_records(q)
-        if named is True:
-            q = q.filter(ServiceRecordTask.person_name.isnot(None),
-                         ServiceRecordTask.person_name != "")
-        elif named is False:
-            q = q.filter((ServiceRecordTask.person_name.is_(None)) |
-                         (ServiceRecordTask.person_name == ""))
-        return int(q.scalar() or 0)
+    @classmethod
+    def _fetch_stats(cls, db: Session, key: str, custom_from: date, custom_to: date) -> dict:
+        start, end = cls._compute_range(db, key, custom_from, custom_to)
 
-    def _named_count(self, start, end):
-        q = (self.db.query(func.count(ServiceRecordTask.id))
-             .join(ServiceRecord, ServiceRecord.id == ServiceRecordTask.service_record_id)
-             .filter(ServiceRecord.report_date >= start, ServiceRecord.report_date <= end,
-                     ServiceRecordTask.person_name.isnot(None),
-                     ServiceRecordTask.person_name != ""))
-        return int(self._it_records(q).scalar() or 0)
+        # روند روزانه‌ی IT (مجموع آن همان کارت KPI خدمات واحد IT است)
+        it_rows = (db.query(ServiceRecord.report_date, func.sum(ServiceRecordTask.quantity))
+                   .join(ServiceRecordTask, ServiceRecord.id == ServiceRecordTask.service_record_id)
+                   .filter(ServiceRecord.report_date >= start, ServiceRecord.report_date <= end))
+        it_rows = cls._it_filter(it_rows).group_by(ServiceRecord.report_date).all()
+        it_by_day = {r[0]: int(r[1] or 0) for r in it_rows if r[0] is not None}
+        it_total_qty = sum(it_by_day.values())
 
-    def _site_count(self, start, end):
-        return int(self.db.query(func.count(SiteDailyActivity.id))
-                   .filter(SiteDailyActivity.report_date >= start,
-                           SiteDailyActivity.report_date <= end).scalar() or 0)
+        # خدمات نام‌دار به تفکیک نوع + کل خدمات نام‌دار
+        named_all_q = (db.query(Task.title, func.count(ServiceRecordTask.id))
+                       .join(ServiceRecordTask, Task.id == ServiceRecordTask.task_id)
+                       .join(ServiceRecord, ServiceRecord.id == ServiceRecordTask.service_record_id)
+                       .filter(ServiceRecord.report_date >= start, ServiceRecord.report_date <= end,
+                               ServiceRecordTask.person_name.isnot(None),
+                               ServiceRecordTask.person_name != ""))
+        named_grouped = (cls._it_filter(named_all_q).group_by(Task.title)
+                         .order_by(func.count(ServiceRecordTask.id).desc()).all())
+        named_count = int(cls._it_filter(
+            db.query(func.count(ServiceRecordTask.id))
+            .join(ServiceRecord, ServiceRecord.id == ServiceRecordTask.service_record_id)
+            .filter(ServiceRecord.report_date >= start, ServiceRecord.report_date <= end,
+                    ServiceRecordTask.person_name.isnot(None),
+                    ServiceRecordTask.person_name != "")
+        ).scalar() or 0)
+        named_top = [(title, int(cnt or 0)) for title, cnt in named_grouped[:10]]
+
+        # فعالیت سایت به تفکیک بستر (مجموع آن همان کارت KPI واحد سایت است)
+        site_plat_rows = (db.query(SiteDailyActivity.platform, func.count(SiteDailyActivity.id))
+                          .filter(SiteDailyActivity.report_date >= start,
+                                  SiteDailyActivity.report_date <= end)
+                          .group_by(SiteDailyActivity.platform)
+                          .order_by(func.count(SiteDailyActivity.id).desc()).all())
+        site_plat = [(plat, int(cnt or 0)) for plat, cnt in site_plat_rows]
+        site_count = sum(cnt for _, cnt in site_plat)
+
+        active_techs = int(db.query(func.count(Technician.id)).filter_by(is_active=True).scalar() or 0)
+
+        # ۱: عملکرد کارشناسان (IT + سایت)
+        it_tech = (db.query(Technician.full_name, func.sum(ServiceRecordTask.quantity))
+                   .join(ServiceRecord, ServiceRecord.technician_id == Technician.id)
+                   .join(ServiceRecordTask, ServiceRecord.id == ServiceRecordTask.service_record_id)
+                   .filter(ServiceRecord.report_date >= start, ServiceRecord.report_date <= end))
+        it_tech = cls._it_filter(it_tech).group_by(Technician.id, Technician.full_name).all()
+        combined = {}
+        for name, qty in it_tech:
+            combined[name or "نامشخص"] = combined.get(name or "نامشخص", 0) + int(qty or 0)
+
+        site_tech = (db.query(Technician.full_name, func.count(SiteDailyActivity.id))
+                     .join(SiteDailyActivity, SiteDailyActivity.technician_id == Technician.id)
+                     .filter(SiteDailyActivity.report_date >= start,
+                             SiteDailyActivity.report_date <= end)
+                     .group_by(Technician.id, Technician.full_name).all())
+        for name, cnt in site_tech:
+            combined[name or "نامشخص"] = combined.get(name or "نامشخص", 0) + int(cnt or 0)
+        top_tech = sorted(combined.items(), key=lambda kv: kv[1], reverse=True)[:8]
+
+        # ۲: بیشترین خدمات IT (شمارشی، بدون نام‌دارها)
+        it_tasks_q = (db.query(Task.title, func.sum(ServiceRecordTask.quantity))
+                      .join(ServiceRecordTask, Task.id == ServiceRecordTask.task_id)
+                      .join(ServiceRecord, ServiceRecord.id == ServiceRecordTask.service_record_id)
+                      .filter(ServiceRecord.report_date >= start, ServiceRecord.report_date <= end,
+                              (ServiceRecordTask.person_name.is_(None)) |
+                              (ServiceRecordTask.person_name == "")))
+        it_tasks = [(t, int(q or 0)) for t, q in (
+            cls._it_filter(it_tasks_q).group_by(Task.title)
+            .order_by(func.sum(ServiceRecordTask.quantity).desc()).limit(10).all()
+        )]
+
+        # ۵: روند روزانه سایت
+        site_rows = (db.query(SiteDailyActivity.report_date, func.count(SiteDailyActivity.id))
+                     .filter(SiteDailyActivity.report_date >= start,
+                             SiteDailyActivity.report_date <= end)
+                     .group_by(SiteDailyActivity.report_date).all())
+        site_by_day = {r[0]: int(r[1] or 0) for r in site_rows if r[0] is not None}
+
+        return {
+            "start": start,
+            "end": end,
+            "it_qty": it_total_qty,
+            "named_count": named_count,
+            "site_count": site_count,
+            "active_techs": active_techs,
+            "top_tech": top_tech,
+            "it_tasks": it_tasks,
+            "named_top": named_top,
+            "site_plat": site_plat,
+            "it_by_day": it_by_day,
+            "site_by_day": site_by_day,
+        }
 
     # --------------------------------------------------------- بازآوری
-    def refresh_dashboard(self):
-        start, end = self._chart_range()
+    def refresh_dashboard(self, *_):
+        key = self.cmb_period.currentData()
+        custom_from = self.date_from.date().toPython()
+        custom_to = self.date_to.date().toPython()
+
+        if is_network_session(self.db):
+            def _bg():
+                with SessionLocal() as worker_db:
+                    return self._fetch_stats(worker_db, key, custom_from, custom_to)
+
+            self._runner.run(_bg, self._on_stats_loaded)
+            return
+
+        stats = self._fetch_stats(self.db, key, custom_from, custom_to)
+        end_read_transaction(self.db)
+        self._on_stats_loaded(stats)
+
+    def _on_stats_loaded(self, stats: dict):
+        self._last_stats = stats
+        self._render_dashboard(stats)
+
+    def _render_dashboard(self, stats: dict):
+        start, end = stats["start"], stats["end"]
         p = theme.palette
         surface = p["surface"]; text_color = p["text"]
 
         # ---- کارت‌ها ----
-        self.card_it.lbl_value.setText(str(self._it_qty(start, end)))
-        self.card_named.lbl_value.setText(str(self._named_count(start, end)))
-        self.card_site.lbl_value.setText(str(self._site_count(start, end)))
-        self.card_techs.lbl_value.setText(
-            str(self.db.query(Technician).filter_by(is_active=True).count()))
+        self.card_it.lbl_value.setText(str(stats["it_qty"]))
+        self.card_named.lbl_value.setText(str(stats["named_count"]))
+        self.card_site.lbl_value.setText(str(stats["site_count"]))
+        self.card_techs.lbl_value.setText(str(stats["active_techs"]))
 
         def hbar(fig, canvas, pairs, color):
             fig.clear(); fig.set_facecolor(surface)
@@ -234,72 +339,17 @@ class DashboardPage(QWidget):
             ax.spines[['top', 'right', 'left', 'bottom']].set_visible(False)
             ax.tick_params(left=False, bottom=False, labelbottom=False,
                            labelsize=9, colors=text_color)
-            fig.tight_layout(); canvas.draw()
+            fig.tight_layout()
+            canvas.draw_idle()
 
-        # ---- ۱: عملکرد کارشناسان (IT + سایت) ----
-        it_tech = (self.db.query(Technician.full_name, func.sum(ServiceRecordTask.quantity))
-                   .join(ServiceRecord, ServiceRecord.technician_id == Technician.id)
-                   .join(ServiceRecordTask, ServiceRecord.id == ServiceRecordTask.service_record_id)
-                   .filter(ServiceRecord.report_date >= start, ServiceRecord.report_date <= end))
-        it_tech = self._it_records(it_tech).group_by(Technician.id, Technician.full_name).all()
-        combined = {}
-        for name, qty in it_tech:
-            combined[name or "نامشخص"] = combined.get(name or "نامشخص", 0) + int(qty or 0)
-        site_tech = (self.db.query(Technician.full_name, func.count(SiteDailyActivity.id))
-                     .join(SiteDailyActivity, SiteDailyActivity.technician_id == Technician.id)
-                     .filter(SiteDailyActivity.report_date >= start,
-                             SiteDailyActivity.report_date <= end)
-                     .group_by(Technician.id, Technician.full_name).all())
-        for name, cnt in site_tech:
-            combined[name or "نامشخص"] = combined.get(name or "نامشخص", 0) + int(cnt or 0)
-        top_tech = sorted(combined.items(), key=lambda kv: kv[1], reverse=True)[:8]
-        hbar(self.fig_tech, self.canvas_tech, top_tech, p["primary"])
-
-        # ---- ۲: بیشترین خدمات IT (شمارشی، بدون نام‌دارها) ----
-        it_tasks = (self.db.query(Task.title, func.sum(ServiceRecordTask.quantity))
-                    .join(ServiceRecordTask, Task.id == ServiceRecordTask.task_id)
-                    .join(ServiceRecord, ServiceRecord.id == ServiceRecordTask.service_record_id)
-                    .filter(ServiceRecord.report_date >= start, ServiceRecord.report_date <= end,
-                            (ServiceRecordTask.person_name.is_(None)) |
-                            (ServiceRecordTask.person_name == "")))
-        it_tasks = (self._it_records(it_tasks).group_by(Task.title)
-                    .order_by(func.sum(ServiceRecordTask.quantity).desc()).limit(10).all())
-        hbar(self.fig_it, self.canvas_it, it_tasks, "#2563EB")
-
-        # ---- ۳: خدمات نام‌دار به تفکیک نوع ----
-        named = (self.db.query(Task.title, func.count(ServiceRecordTask.id))
-                 .join(ServiceRecordTask, Task.id == ServiceRecordTask.task_id)
-                 .join(ServiceRecord, ServiceRecord.id == ServiceRecordTask.service_record_id)
-                 .filter(ServiceRecord.report_date >= start, ServiceRecord.report_date <= end,
-                         ServiceRecordTask.person_name.isnot(None),
-                         ServiceRecordTask.person_name != ""))
-        named = (self._it_records(named).group_by(Task.title)
-                 .order_by(func.count(ServiceRecordTask.id).desc()).limit(10).all())
-        hbar(self.fig_named, self.canvas_named, named, "#7C3AED")
-
-        # ---- ۴: فعالیت سایت به تفکیک بستر ----
-        site_plat = (self.db.query(SiteDailyActivity.platform, func.count(SiteDailyActivity.id))
-                     .filter(SiteDailyActivity.report_date >= start,
-                             SiteDailyActivity.report_date <= end)
-                     .group_by(SiteDailyActivity.platform)
-                     .order_by(func.count(SiteDailyActivity.id).desc()).all())
-        hbar(self.fig_site, self.canvas_site, site_plat, "#0D9488")
-
-        # ---- ۵: روند روزانه (IT و سایت) ----
-        it_rows = (self.db.query(ServiceRecord.report_date, func.sum(ServiceRecordTask.quantity))
-                   .join(ServiceRecordTask, ServiceRecord.id == ServiceRecordTask.service_record_id)
-                   .filter(ServiceRecord.report_date >= start, ServiceRecord.report_date <= end))
-        it_rows = self._it_records(it_rows).group_by(ServiceRecord.report_date).all()
-        it_by_day = {r[0]: int(r[1] or 0) for r in it_rows if r[0] is not None}
-        site_rows = (self.db.query(SiteDailyActivity.report_date, func.count(SiteDailyActivity.id))
-                     .filter(SiteDailyActivity.report_date >= start,
-                             SiteDailyActivity.report_date <= end)
-                     .group_by(SiteDailyActivity.report_date).all())
-        site_by_day = {r[0]: int(r[1] or 0) for r in site_rows if r[0] is not None}
+        hbar(self.fig_tech, self.canvas_tech, stats["top_tech"], p["primary"])
+        hbar(self.fig_it, self.canvas_it, stats["it_tasks"], "#2563EB")
+        hbar(self.fig_named, self.canvas_named, stats["named_top"], "#7C3AED")
+        hbar(self.fig_site, self.canvas_site, stats["site_plat"], "#0D9488")
 
         days = [start + timedelta(days=i) for i in range((end - start).days + 1)]
-        it_vals = [it_by_day.get(d, 0) for d in days]
-        site_vals = [site_by_day.get(d, 0) for d in days]
+        it_vals = [stats["it_by_day"].get(d, 0) for d in days]
+        site_vals = [stats["site_by_day"].get(d, 0) for d in days]
 
         self.fig_trend.clear(); self.fig_trend.set_facecolor(surface)
         ax = self.fig_trend.add_subplot(111); ax.set_facecolor(surface)
@@ -321,4 +371,5 @@ class DashboardPage(QWidget):
         ax.spines[['left', 'bottom']].set_color(p["border"])
         ax.tick_params(labelsize=8, colors=text_color)
         ax.grid(axis='y', color=p["border"], linewidth=0.6, alpha=0.6)
-        self.fig_trend.tight_layout(); self.canvas_trend.draw()
+        self.fig_trend.tight_layout()
+        self.canvas_trend.draw_idle()

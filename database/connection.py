@@ -12,10 +12,35 @@ db_path = config.local_sqlite_path() if DB_URL.startswith("sqlite") else None
 # برای SQL Server / PostgreSQL روی سرور، pool_pre_ping اتصال‌های قطع‌شده را ترمیم می‌کند
 _engine_kwargs = {"echo": False, "future": True}
 if not DB_URL.startswith("sqlite"):
-    _engine_kwargs.update(pool_pre_ping=True, pool_recycle=1800)
+    _engine_kwargs.update(pool_pre_ping=True, pool_recycle=900, pool_size=5, max_overflow=10)
+    if DB_URL.startswith("postgresql"):
+        _engine_kwargs["connect_args"] = {
+            "connect_timeout": 5,
+            "keepalives": 1,
+            "keepalives_idle": 30,
+            "keepalives_interval": 10,
+            "keepalives_count": 3,
+            "options": "-c statement_timeout=30000",
+        }
 
 engine = create_engine(DB_URL, **_engine_kwargs)
-SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
+SessionLocal = sessionmaker(
+    autocommit=False,
+    autoflush=False,
+    expire_on_commit=False,
+    bind=engine,
+)
+
+
+def end_read_transaction(db):
+    """تراکنشِ فقط‌خواندنی را می‌بندد تا اتصال در حالت idle in transaction نماند و به pool برگردد."""
+    if db is None:
+        return
+    if not db.new and not db.dirty and not db.deleted and db.in_transaction():
+        try:
+            db.commit()
+        except Exception:
+            db.rollback()
 
 
 def _seed_path():
@@ -134,14 +159,42 @@ def _migrate():
                 "UPDATE service_record_tasks SET quantity = 1 WHERE quantity IS NULL"))
 
 
+def _ensure_indexes():
+    """ایندکس‌های کمکی روی ستون‌های پرکاربرد فیلتر و join برای سرعت بالا روی سرور."""
+    statements = [
+        "CREATE INDEX IF NOT EXISTS ix_service_records_report_date ON service_records (report_date)",
+        "CREATE INDEX IF NOT EXISTS ix_service_records_tech_dept_date ON service_records (technician_id, department, report_date)",
+        "CREATE INDEX IF NOT EXISTS ix_service_record_tasks_record_id ON service_record_tasks (service_record_id)",
+        "CREATE INDEX IF NOT EXISTS ix_service_record_tasks_task_id ON service_record_tasks (task_id)",
+    ]
+    if engine.dialect.name not in ("sqlite", "postgresql"):
+        return
+    try:
+        with engine.begin() as conn:
+            if engine.dialect.name == "postgresql":
+                conn.execute(text("SET LOCAL lock_timeout = '3s'"))
+            for sql in statements:
+                conn.execute(text(sql))
+    except Exception:
+        # اگر جدول قفل بود، ایندکس‌گذاری جلوی بالا آمدن برنامه را نگیرد
+        pass
+
+
 def _propagate_department(db):
-    """بخشِ دسته‌های اصلی را روی همه‌ی زیرمجموعه‌هایشان اعمال می‌کند."""
+    """بخشِ دسته‌های اصلی را روی همه‌ی زیرمجموعه‌هایشان اعمال می‌کند (با یک کوئری واحد)."""
     changed = False
-    roots = db.query(Task).filter(Task.parent_task_id.is_(None)).all()
+    all_tasks = db.query(Task).all()
+    children_map = {}
+    roots = []
+    for t in all_tasks:
+        if t.parent_task_id is None:
+            roots.append(t)
+        else:
+            children_map.setdefault(t.parent_task_id, []).append(t)
 
     def walk(task, dept):
         nonlocal changed
-        for sub in task.sub_tasks:
+        for sub in children_map.get(task.id, ()):
             if sub.department != dept:
                 sub.department = dept
                 changed = True
@@ -157,6 +210,7 @@ def init_db():
     _install_seed_if_fresh()
     Base.metadata.create_all(bind=engine)
     _migrate()
+    _ensure_indexes()
 
     with SessionLocal() as db:
         # ساخت کاربر ادمین پیش‌فرض اگر وجود نداشت
@@ -173,3 +227,4 @@ def init_db():
             db.add(admin)
             db.commit()
         _propagate_department(db)
+        end_read_transaction(db)

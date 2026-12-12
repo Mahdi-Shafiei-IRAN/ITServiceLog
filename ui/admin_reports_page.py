@@ -7,12 +7,15 @@ from PySide6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QLabel,
 from PySide6.QtCore import Qt, QDate
 from ui.date_edit import JalaliDateEdit
 from utils import jalali
-from sqlalchemy.orm import Session
-from database.models import ServiceRecord, Technician, DEPARTMENTS
+from sqlalchemy.orm import Session, selectinload, joinedload
+from database.connection import SessionLocal, end_read_transaction
+from database.models import ServiceRecord, ServiceRecordTask, Technician, DEPARTMENTS
 # export_records_to_excel به‌صورت تنبل داخل متد خروجی import می‌شود (سرعت استارتاپ)
 from reports import summary
+from ui.async_worker import AsyncTaskRunner, is_network_session, run_excel_export
 from ui.record_edit_dialog import EditServiceRecordDialog
 from ui.my_reports_page import RecordDetailDialog
+from ui.widgets import fast_populate_table, bind_debounced_search
 
 
 def week_start(d):
@@ -25,6 +28,7 @@ class AdminReportsPage(QWidget):
     def __init__(self, db_session: Session):
         super().__init__()
         self.db = db_session
+        self._runner = AsyncTaskRunner(self)
         self.records = []
         self.all_records = []
         self.setup_ui()
@@ -39,7 +43,7 @@ class AdminReportsPage(QWidget):
 
         self.txt_search = QLineEdit()
         self.txt_search.setPlaceholderText("جستجوی سراسری (خدمت، نام فرد، سیستم، توضیح)...")
-        self.txt_search.textChanged.connect(self.filter_data)
+        bind_debounced_search(self.txt_search, self.filter_data)
 
         self.cmb_tech = QComboBox()
         self.cmb_tech.addItem("همه کارشناسان", None)
@@ -166,25 +170,57 @@ class AdminReportsPage(QWidget):
         layout.addWidget(self.lbl_status)
 
     # ---------------- بارگذاری داده ----------------
-    def load_data(self):
+    @staticmethod
+    def _fetch_from_db(db: Session):
+        techs = [(t.full_name, t.id)
+                 for t in db.query(Technician).populate_existing().filter_by(is_active=True).all()]
+        all_records = (
+            db.query(ServiceRecord)
+            .populate_existing()
+            .options(
+                selectinload(ServiceRecord.tasks).joinedload(ServiceRecordTask.task),
+                joinedload(ServiceRecord.technician),
+            )
+            .order_by(ServiceRecord.created_at.desc())
+            .all()
+        )
+        all_records.sort(key=lambda r: summary.record_date(r) or date.min, reverse=True)
+        return techs, all_records
+
+    def _apply_loaded(self, payload):
+        techs, all_records = payload
         self.cmb_tech.blockSignals(True)
         current = self.cmb_tech.currentData()
         self.cmb_tech.clear()
         self.cmb_tech.addItem("همه کارشناسان", None)
-        for t in self.db.query(Technician).filter_by(is_active=True).all():
-            self.cmb_tech.addItem(t.full_name, t.id)
+        for full_name, tid in techs:
+            self.cmb_tech.addItem(full_name, tid)
         idx = self.cmb_tech.findData(current)
         if idx >= 0:
             self.cmb_tech.setCurrentIndex(idx)
         self.cmb_tech.blockSignals(False)
-
-        self.all_records = (
-            self.db.query(ServiceRecord)
-            .order_by(ServiceRecord.created_at.desc())
-            .all()
-        )
-        self.all_records.sort(key=lambda r: summary.record_date(r) or date.min, reverse=True)
+        self.all_records = all_records
         self.filter_data()
+
+    def load_data(self):
+        if is_network_session(self.db):
+            def _bg():
+                with SessionLocal() as worker_db:
+                    result = self._fetch_from_db(worker_db)
+                    worker_db.expunge_all()
+                    return result
+
+            self._runner.run(
+                _bg,
+                self._apply_loaded,
+                on_error=lambda msg: QMessageBox.warning(
+                    self, "خطای اتصال", f"دریافت گزارشات کلی IT ممکن نشد:\n{msg}"),
+            )
+            return
+
+        payload = self._fetch_from_db(self.db)
+        end_read_transaction(self.db)
+        self._apply_loaded(payload)
 
     def show_record_details(self, index):
         row = index.row()
@@ -263,28 +299,30 @@ class AdminReportsPage(QWidget):
         self.chk_select_all.setChecked(False)
         self.chk_select_all.blockSignals(False)
 
-        self.table.setRowCount(len(records))
-        for row, rec in enumerate(records):
-            chk = QTableWidgetItem()
-            chk.setFlags(Qt.ItemIsUserCheckable | Qt.ItemIsEnabled | Qt.ItemIsSelectable)
-            chk.setCheckState(Qt.Unchecked)
-            chk.setTextAlignment(Qt.AlignCenter)
-            self.table.setItem(row, 0, chk)
+        def _populate():
+            self.table.setRowCount(len(records))
+            for row, rec in enumerate(records):
+                chk = QTableWidgetItem()
+                chk.setFlags(Qt.ItemIsUserCheckable | Qt.ItemIsEnabled | Qt.ItemIsSelectable)
+                chk.setCheckState(Qt.Unchecked)
+                chk.setTextAlignment(Qt.AlignCenter)
+                self.table.setItem(row, 0, chk)
 
-            values = [
-                str(row + 1),
-                f"#{rec.id}",
-                summary.date_text(rec),
-                summary.dept_label(rec),
-                rec.technician_name_snapshot or "-",
-                str(summary.total_count(rec)),
-                summary.summary_text(rec),
-            ]
-            for col, val in enumerate(values, start=1):
-                item = QTableWidgetItem(val)
-                item.setTextAlignment(Qt.AlignCenter if col < 7 else Qt.AlignLeft | Qt.AlignVCenter)
-                self.table.setItem(row, col, item)
+                values = [
+                    str(row + 1),
+                    f"#{rec.id}",
+                    summary.date_text(rec),
+                    summary.dept_label(rec),
+                    rec.technician_name_snapshot or "-",
+                    str(summary.total_count(rec)),
+                    summary.summary_text(rec),
+                ]
+                for col, val in enumerate(values, start=1):
+                    item = QTableWidgetItem(val)
+                    item.setTextAlignment(Qt.AlignCenter if col < 7 else Qt.AlignLeft | Qt.AlignVCenter)
+                    self.table.setItem(row, col, item)
 
+        fast_populate_table(self.table, _populate)
         total = sum(summary.total_count(r) for r in records)
         self.lbl_status.setText(
             f"نمایش {len(records)} برگه‌ی روزانه | مجموع خدمات: {total} | "
@@ -333,10 +371,12 @@ class AdminReportsPage(QWidget):
         )
         if confirm != QMessageBox.Yes:
             return
-        for rec in targets:
-            for line in list(rec.tasks):
-                self.db.delete(line)
-            self.db.delete(rec)
+        ids = [rec.id for rec in targets if rec.id is not None]
+        if ids:
+            self.db.query(ServiceRecordTask).filter(
+                ServiceRecordTask.service_record_id.in_(ids)).delete(synchronize_session=False)
+            self.db.query(ServiceRecord).filter(
+                ServiceRecord.id.in_(ids)).delete(synchronize_session=False)
         self.db.commit()
         QMessageBox.information(self, "موفق", f"{len(targets)} رکورد حذف شد.")
         self.load_data()
@@ -361,10 +401,12 @@ class AdminReportsPage(QWidget):
         if not filepath:
             return
         from reports.excel_exporter import export_records_to_excel
-        try:
-            selected_tech_id = self.cmb_tech.currentData()
-            selected_tech = self.db.get(Technician, selected_tech_id) if selected_tech_id else None
-            export_records_to_excel(filepath, records, technician=selected_tech)
-            QMessageBox.information(self, "موفق", f"فایل اکسل با موفقیت ذخیره شد:\n{filepath}")
-        except Exception as e:
-            QMessageBox.critical(self, "خطا", f"خطا در ایجاد فایل اکسل:\n{str(e)}")
+        selected_tech_id = self.cmb_tech.currentData()
+        selected_tech = self.db.get(Technician, selected_tech_id) if selected_tech_id else None
+        end_read_transaction(self.db)
+        records_snap = list(records)
+        run_excel_export(
+            self,
+            lambda: export_records_to_excel(filepath, records_snap, technician=selected_tech),
+            f"فایل اکسل با موفقیت ذخیره شد:\n{filepath}",
+        )

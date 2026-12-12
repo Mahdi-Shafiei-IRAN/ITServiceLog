@@ -9,11 +9,14 @@ from PySide6.QtWidgets import (
 from PySide6.QtCore import Qt, QDate
 from ui.date_edit import JalaliDateEdit
 from utils import jalali
-from sqlalchemy.orm import Session
-from database.models import ServiceRecord, DEPARTMENTS
+from sqlalchemy.orm import Session, selectinload, joinedload
+from database.connection import SessionLocal, end_read_transaction
+from database.models import ServiceRecord, ServiceRecordTask, DEPARTMENTS
 # export_records_to_excel به‌صورت تنبل داخل متد خروجی import می‌شود (سرعت استارتاپ)
 from reports import summary
+from ui.async_worker import AsyncTaskRunner, is_network_session, run_excel_export
 from ui.record_edit_dialog import EditServiceRecordDialog
+from ui.widgets import fast_populate_table, bind_debounced_search
 
 
 def week_start(d):
@@ -86,14 +89,16 @@ class RecordDetailDialog(QDialog):
 
 
 class MyReportsPage(QWidget):
-    def __init__(self, db_session: Session, current_technician):
+    def __init__(self, db_session: Session, current_technician, defer_initial_load: bool = False):
         super().__init__()
         self.db = db_session
         self.technician = current_technician
+        self._runner = AsyncTaskRunner(self)
         self.records = []       # همه‌ی برگه‌های کارشناس
         self.displayed = []     # برگه‌های در حال نمایش (پس از فیلتر)
         self.setup_ui()
-        self.load_records()
+        if not defer_initial_load:
+            self.load_records()
 
     def setup_ui(self):
         layout = QVBoxLayout(self)
@@ -110,7 +115,7 @@ class MyReportsPage(QWidget):
         self.txt_search = QLineEdit()
         self.txt_search.setPlaceholderText("جستجو در خدمات، نام افراد، سیستم یا توضیحات...")
         self.txt_search.setFixedWidth(300)
-        self.txt_search.textChanged.connect(self.filter_records)
+        bind_debounced_search(self.txt_search, self.filter_records)
         top_bar.addWidget(self.txt_search)
 
         btn_refresh = QPushButton("بروزرسانی")
@@ -226,15 +231,46 @@ class MyReportsPage(QWidget):
         layout.addWidget(self.lbl_status)
 
     # ---------------- بارگذاری ----------------
-    def load_records(self):
-        self.records = (
-            self.db.query(ServiceRecord)
-            .filter_by(technician_id=self.technician.id)
+    @staticmethod
+    def _fetch_from_db(db: Session, tech_id: int):
+        records = (
+            db.query(ServiceRecord)
+            .populate_existing()
+            .options(
+                selectinload(ServiceRecord.tasks).joinedload(ServiceRecordTask.task),
+                joinedload(ServiceRecord.technician),
+            )
+            .filter_by(technician_id=tech_id)
             .order_by(ServiceRecord.created_at.desc())
             .all()
         )
-        self.records.sort(key=lambda r: summary.record_date(r) or date.min, reverse=True)
+        records.sort(key=lambda r: summary.record_date(r) or date.min, reverse=True)
+        return records
+
+    def _apply_loaded(self, records):
+        self.records = records
         self.filter_records()
+
+    def load_records(self):
+        tech_id = self.technician.id
+        if is_network_session(self.db):
+            def _bg():
+                with SessionLocal() as worker_db:
+                    result = self._fetch_from_db(worker_db, tech_id)
+                    worker_db.expunge_all()
+                    return result
+
+            self._runner.run(
+                _bg,
+                self._apply_loaded,
+                on_error=lambda msg: QMessageBox.warning(
+                    self, "خطای اتصال", f"دریافت گزارش‌های شما ممکن نشد:\n{msg}"),
+            )
+            return
+
+        records = self._fetch_from_db(self.db, tech_id)
+        end_read_transaction(self.db)
+        self._apply_loaded(records)
 
     def show_record_details(self, index):
         row = index.row()
@@ -305,27 +341,29 @@ class MyReportsPage(QWidget):
         self.chk_select_all.setChecked(False)
         self.chk_select_all.blockSignals(False)
 
-        self.table.setRowCount(len(records))
-        for row, rec in enumerate(records):
-            chk = QTableWidgetItem()
-            chk.setFlags(Qt.ItemIsUserCheckable | Qt.ItemIsEnabled | Qt.ItemIsSelectable)
-            chk.setCheckState(Qt.Unchecked)
-            chk.setTextAlignment(Qt.AlignCenter)
-            self.table.setItem(row, 0, chk)
+        def _populate():
+            self.table.setRowCount(len(records))
+            for row, rec in enumerate(records):
+                chk = QTableWidgetItem()
+                chk.setFlags(Qt.ItemIsUserCheckable | Qt.ItemIsEnabled | Qt.ItemIsSelectable)
+                chk.setCheckState(Qt.Unchecked)
+                chk.setTextAlignment(Qt.AlignCenter)
+                self.table.setItem(row, 0, chk)
 
-            values = [
-                str(row + 1),
-                f"#{rec.id}",
-                summary.date_text(rec),
-                summary.dept_label(rec),
-                str(summary.total_count(rec)),
-                summary.summary_text(rec),
-            ]
-            for col, val in enumerate(values, start=1):
-                item = QTableWidgetItem(val)
-                item.setTextAlignment(Qt.AlignCenter if col < 6 else Qt.AlignLeft | Qt.AlignVCenter)
-                self.table.setItem(row, col, item)
+                values = [
+                    str(row + 1),
+                    f"#{rec.id}",
+                    summary.date_text(rec),
+                    summary.dept_label(rec),
+                    str(summary.total_count(rec)),
+                    summary.summary_text(rec),
+                ]
+                for col, val in enumerate(values, start=1):
+                    item = QTableWidgetItem(val)
+                    item.setTextAlignment(Qt.AlignCenter if col < 6 else Qt.AlignLeft | Qt.AlignVCenter)
+                    self.table.setItem(row, col, item)
 
+        fast_populate_table(self.table, _populate)
         total = sum(summary.total_count(r) for r in records)
         self.lbl_status.setText(
             f"نمایش {len(records)} روز | مجموع خدمات: {total} | دابل‌کلیک روی ردیف برای جزئیات.")
@@ -373,10 +411,12 @@ class MyReportsPage(QWidget):
         )
         if confirm != QMessageBox.Yes:
             return
-        for rec in targets:
-            for line in list(rec.tasks):
-                self.db.delete(line)
-            self.db.delete(rec)
+        ids = [rec.id for rec in targets if rec.id is not None]
+        if ids:
+            self.db.query(ServiceRecordTask).filter(
+                ServiceRecordTask.service_record_id.in_(ids)).delete(synchronize_session=False)
+            self.db.query(ServiceRecord).filter(
+                ServiceRecord.id.in_(ids)).delete(synchronize_session=False)
         self.db.commit()
         QMessageBox.information(self, "موفق", f"{len(targets)} گزارش حذف شد.")
         self.load_records()
@@ -401,8 +441,10 @@ class MyReportsPage(QWidget):
         if not filepath:
             return
         from reports.excel_exporter import export_records_to_excel
-        try:
-            export_records_to_excel(filepath, records, technician=self.technician)
-            QMessageBox.information(self, "موفق", f"فایل اکسل ذخیره شد:\n{filepath}")
-        except Exception as e:
-            QMessageBox.critical(self, "خطا", f"خطا در ایجاد فایل اکسل:\n{str(e)}")
+        records_snap = list(records)
+        tech = self.technician
+        run_excel_export(
+            self,
+            lambda: export_records_to_excel(filepath, records_snap, technician=tech),
+            f"فایل اکسل ذخیره شد:\n{filepath}",
+        )

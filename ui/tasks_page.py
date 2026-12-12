@@ -3,17 +3,19 @@ from PySide6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QLabel,
                                QMessageBox, QCheckBox, QInputDialog)
 from PySide6.QtCore import Qt
 from sqlalchemy.orm import Session
+from database.connection import end_read_transaction
 from database.models import Task, ServiceRecordTask, DEPT_IT
 
 
 class TasksPage(QWidget):
     """مدیریت درخت خدمات، به تفکیک بخش (IT / سایت) با امکان ویرایش و حذف."""
 
-    def __init__(self, db_session: Session):
+    def __init__(self, db_session: Session, defer_initial_load: bool = False):
         super().__init__()
         self.db = db_session
         self.setup_ui()
-        self.load_tasks()
+        if not defer_initial_load:
+            self.load_tasks()
 
     def setup_ui(self):
         layout = QVBoxLayout(self)
@@ -114,19 +116,34 @@ class TasksPage(QWidget):
     def load_tasks(self):
         dept = self.current_department()
         selected_id = self._selected_id()
-        self.tree.clear()
-        top_tasks = (self.db.query(Task)
-                     .filter(Task.parent_task_id.is_(None),
-                             Task.is_active.is_(True),
-                             Task.department == dept)
+        all_tasks = (self.db.query(Task)
+                     .populate_existing()
+                     .filter(Task.is_active.is_(True), Task.department == dept)
                      .order_by(Task.position, Task.id)
                      .all())
-        for task in top_tasks:
-            item = self._make_item(self.tree, task)
-            self._load_sub_tasks(item, task)
-        self.tree.expandAll()
-        if selected_id:
-            self._select_by_id(selected_id)
+        end_read_transaction(self.db)
+
+        children_map = {}
+        top_tasks = []
+        for t in all_tasks:
+            if t.parent_task_id is None:
+                top_tasks.append(t)
+            else:
+                children_map.setdefault(t.parent_task_id, []).append(t)
+        for kids in children_map.values():
+            kids.sort(key=lambda t: ((t.position or 0), t.id))
+
+        self.tree.setUpdatesEnabled(False)
+        try:
+            self.tree.clear()
+            for task in top_tasks:
+                item = self._make_item(self.tree, task)
+                self._load_sub_tasks(item, task, children_map)
+            self.tree.expandAll()
+            if selected_id:
+                self._select_by_id(selected_id)
+        finally:
+            self.tree.setUpdatesEnabled(True)
 
     def _make_item(self, parent, task):
         mode = "تک‌تک با نام" if task.requires_name else "شمارش روزانه"
@@ -134,15 +151,10 @@ class TasksPage(QWidget):
         item.setData(0, Qt.UserRole, task.id)
         return item
 
-    def _load_sub_tasks(self, parent_item, parent_task):
-        for sub in self._ordered_children(parent_task):
-            if sub.is_active:
-                child = self._make_item(parent_item, sub)
-                self._load_sub_tasks(child, sub)
-
-    @staticmethod
-    def _ordered_children(parent_task):
-        return sorted(parent_task.sub_tasks, key=lambda t: ((t.position or 0), t.id))
+    def _load_sub_tasks(self, parent_item, parent_task, children_map):
+        for sub in children_map.get(parent_task.id, ()):
+            child = self._make_item(parent_item, sub)
+            self._load_sub_tasks(child, sub, children_map)
 
     def _selected_id(self):
         item = self.tree.currentItem()

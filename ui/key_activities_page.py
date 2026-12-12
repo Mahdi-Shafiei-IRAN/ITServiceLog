@@ -18,15 +18,18 @@ from ui.date_edit import JalaliDateEdit
 from utils import jalali
 from sqlalchemy.orm import selectinload
 
+from database.connection import SessionLocal, end_read_transaction
 from database.models import (KeyActivity, Technician, KEY_STATUSES, KEY_STATUS_DONE,
                              KEY_STATUS_IN_PROGRESS, KEY_STATUS_PLANNED, KEY_STATUS_ON_HOLD,
                              KEY_STATUS_CANCELLED, KEY_PRIORITIES, KEY_PRIORITY_NORMAL,
                              KEY_PRIORITY_HIGH, KEY_PRIORITY_TOP)
 from reports.key_activities_exporter import export_key_activities_to_excel, default_filename
 from services import key_activity_service as svc
+from ui.async_worker import AsyncTaskRunner, is_network_session, run_excel_export
 from ui.key_activity_dialog import KeyActivityDialog
 from ui.period_filter import PeriodFilter
 from ui.theme import theme, set_tone, tone_color
+from ui.widgets import fast_populate_table, bind_debounced_search
 
 # (کلید خلاصه، عنوان، رنگ)
 _STATS = [
@@ -100,11 +103,13 @@ class _ActivityTable(QTableWidget):
 
 
 class KeyActivitiesPage(QWidget):
-    def __init__(self, db_session, technician, admin=False, parent=None):
+    def __init__(self, db_session, technician, admin=False, parent=None,
+                 defer_initial_load: bool = False):
         super().__init__(parent)
         self.db = db_session
         self.technician = technician
         self.admin = admin
+        self._runner = AsyncTaskRunner(self)
         self.all = []
         self.shown = []
         self.current = None
@@ -114,9 +119,17 @@ class KeyActivitiesPage(QWidget):
         self.update_box = None
         self.cmb_owner = None
         self.setup_ui()
-        self.load_data()
+        if not defer_initial_load:
+            self.load_data()
         # رنگ‌های جدول (وضعیت/اهمیت) و خط زمانی از پالت می‌آیند؛ با عوض شدن تم دوباره بکش
         theme.changed.connect(self._on_theme_changed)
+        self.destroyed.connect(self._disconnect_theme)
+
+    def _disconnect_theme(self, *_):
+        try:
+            theme.changed.disconnect(self._on_theme_changed)
+        except Exception:
+            pass
 
     # ------------------------------------------------------------------ UI
     def setup_ui(self):
@@ -175,7 +188,7 @@ class KeyActivitiesPage(QWidget):
         self.txt_search = QLineEdit()
         self.txt_search.setPlaceholderText("جستجو در عنوان، شرح، نتیجه و به‌روزرسانی‌ها...")
         self.txt_search.setClearButtonEnabled(True)
-        self.txt_search.textChanged.connect(self.apply_filters)
+        bind_debounced_search(self.txt_search, self.apply_filters)
         bar.addWidget(QLabel("جستجو:"))
         bar.addWidget(self.txt_search, 2)
         self.cmb_status = self._filter_combo("همه‌ی وضعیت‌ها", KEY_STATUSES)
@@ -423,23 +436,53 @@ class KeyActivitiesPage(QWidget):
         return lbl
 
     # ------------------------------------------------------------ داده‌ها
+    @staticmethod
+    def _fetch_from_db(db, admin: bool, tech_id):
+        categories = [(c, c) for c in svc.category_suggestions(db)]
+        # eager-load به‌روزرسانی‌ها تا یک پرس‌وجوی شبکه‌ای جدا برای هر کار لازم نشود
+        query = db.query(KeyActivity).populate_existing().options(selectinload(KeyActivity.updates))
+        owners = []
+        if admin:
+            owner_ids = {tid for (tid,) in db.query(KeyActivity.technician_id).distinct()}
+            techs = db.query(Technician).populate_existing().order_by(Technician.full_name).all()
+            owners = [(t.full_name, t.id) for t in techs
+                      if (t.is_active and t.can_use_key_activities()) or t.id in owner_ids]
+        else:
+            query = query.filter(KeyActivity.technician_id == tech_id)
+        activities = query.all()
+        return categories, owners, activities
+
+    def _apply_loaded(self, payload, select_id):
+        categories, owners, activities = payload
+        self._refresh_combo(self.cmb_category, categories)
+        if self.admin and self.cmb_owner is not None:
+            self._refresh_combo(self.cmb_owner, owners)
+        self.all = activities
+        self.apply_filters(select_id=select_id)
+
     def load_data(self, select_id=None):
         if select_id is None:
             select_id = self._current_id
-        self._refresh_combo(self.cmb_category,
-                            [(c, c) for c in svc.category_suggestions(self.db)])
-        # eager-load به‌روزرسانی‌ها تا یک پرس‌وجوی شبکه‌ای جدا برای هر کار لازم نشود
-        query = self.db.query(KeyActivity).options(selectinload(KeyActivity.updates))
-        if self.admin:
-            owner_ids = {tid for (tid,) in self.db.query(KeyActivity.technician_id).distinct()}
-            techs = self.db.query(Technician).order_by(Technician.full_name).all()
-            self._refresh_combo(self.cmb_owner, [(t.full_name, t.id) for t in techs
-                                                 if (t.is_active and t.can_use_key_activities())
-                                                 or t.id in owner_ids])
-        else:
-            query = query.filter(KeyActivity.technician_id == self.technician.id)
-        self.all = query.all()
-        self.apply_filters(select_id=select_id)
+        tech_id = self.technician.id if self.technician is not None else None
+        admin = self.admin
+        if is_network_session(self.db):
+            def _bg():
+                with SessionLocal() as worker_db:
+                    result = self._fetch_from_db(worker_db, admin, tech_id)
+                    worker_db.expunge_all()
+                    return result
+
+            self._runner.run(
+                _bg,
+                lambda payload: self._apply_loaded(payload, select_id),
+                on_error=lambda msg: QMessageBox.warning(
+                    self, "خطای اتصال", f"دریافت کارهای شاخص ممکن نشد:\n{msg}"),
+            )
+            return
+
+        payload = self._fetch_from_db(self.db, admin, tech_id)
+        end_read_transaction(self.db)
+        self._apply_loaded(payload, select_id)
 
     def _refresh_combo(self, combo, items):
         """گزینه‌ها را تازه می‌کند (به‌جز «همه») و انتخاب فعلی را حفظ می‌کند."""
@@ -473,32 +516,33 @@ class KeyActivitiesPage(QWidget):
 
     def _fill_table(self):
         t = self.table
-        t.blockSignals(True)
-        t.clearSelection()
-        t.setRowCount(len(self.shown))
-        for row, a in enumerate(self.shown):
-            values = [a.title]
-            if self.admin:
-                values.append(a.technician_name_snapshot or "-")
-            values += [a.category or "-", a.priority or "-", a.status or "-", "",
-                       _dt(a.start_date), _dt(svc.last_update_date(a))]
-            for col, value in enumerate(values):
-                item = QTableWidgetItem(str(value))
-                item.setTextAlignment((Qt.AlignRight if col == 0 else Qt.AlignCenter)
-                                      | Qt.AlignVCenter)
-                if col == 0:
-                    item.setToolTip(a.title)
-                    if a.priority == KEY_PRIORITY_TOP:
-                        font = item.font()
-                        font.setBold(True)
-                        item.setFont(font)
-                elif col == self._status_col:
-                    self._paint_tone(item, STATUS_TONES.get(a.status))
-                elif col == self._priority_col and a.priority != KEY_PRIORITY_NORMAL:
-                    self._paint_tone(item, PRIORITY_TONES.get(a.priority))
-                t.setItem(row, col, item)
-            t.setCellWidget(row, self._progress_col, self._progress_cell(a))
-        t.blockSignals(False)
+
+        def _populate():
+            t.setRowCount(len(self.shown))
+            for row, a in enumerate(self.shown):
+                values = [a.title]
+                if self.admin:
+                    values.append(a.technician_name_snapshot or "-")
+                values += [a.category or "-", a.priority or "-", a.status or "-", "",
+                           _dt(a.start_date), _dt(svc.last_update_date(a))]
+                for col, value in enumerate(values):
+                    item = QTableWidgetItem(str(value))
+                    item.setTextAlignment((Qt.AlignRight if col == 0 else Qt.AlignCenter)
+                                          | Qt.AlignVCenter)
+                    if col == 0:
+                        item.setToolTip(a.title)
+                        if a.priority == KEY_PRIORITY_TOP:
+                            font = item.font()
+                            font.setBold(True)
+                            item.setFont(font)
+                    elif col == self._status_col:
+                        self._paint_tone(item, STATUS_TONES.get(a.status))
+                    elif col == self._priority_col and a.priority != KEY_PRIORITY_NORMAL:
+                        self._paint_tone(item, PRIORITY_TONES.get(a.priority))
+                    t.setItem(row, col, item)
+                t.setCellWidget(row, self._progress_col, self._progress_cell(a))
+
+        fast_populate_table(t, _populate)
         self.lbl_count.setText(f"تعداد کارهای نمایش‌داده‌شده: {len(self.shown)}")
         self._update_empty_state()
 
@@ -650,7 +694,8 @@ class KeyActivitiesPage(QWidget):
         اگر کار در همین فاصله (مثلاً از یک ماشین دیگر) حذف شده باشد، پیام می‌دهد،
         انتخاب را پاک می‌کند و صفحه را تازه می‌کند.
         """
-        act = self.db.get(KeyActivity, self._current_id) if self._current_id is not None else None
+        act = (self.db.get(KeyActivity, self._current_id, populate_existing=True)
+               if self._current_id is not None else None)
         if act is None:
             QMessageBox.information(self, "توجه",
                                     "این کار دیگر وجود ندارد (احتمالاً حذف شده است).")
@@ -746,9 +791,12 @@ class KeyActivitiesPage(QWidget):
             # اگر ادمین فیلتر «ثبت‌کننده» را زده باشد، شیت جمع‌بندی همان فرد را نام ببرد
             owner_id = self.cmb_owner.currentData() if self.cmb_owner is not None else None
             owner = self.db.get(Technician, owner_id) if owner_id is not None else None
-        try:
-            export_key_activities_to_excel(
-                path, self.shown, rng, owner=owner, show_owner=self.admin)
-            QMessageBox.information(self, "موفق", f"فایل اکسل ذخیره شد:\n{path}")
-        except Exception as exc:
-            QMessageBox.critical(self, "خطا", f"خطا در ایجاد فایل اکسل:\n{exc}")
+            end_read_transaction(self.db)
+        shown_snap = list(self.shown)
+        show_owner = self.admin
+        run_excel_export(
+            self,
+            lambda: export_key_activities_to_excel(
+                path, shown_snap, rng, owner=owner, show_owner=show_owner),
+            f"فایل اکسل ذخیره شد:\n{path}",
+        )
