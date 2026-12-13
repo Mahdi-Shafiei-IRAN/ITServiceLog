@@ -10,6 +10,7 @@ from ui.date_edit import JalaliDateEdit
 from database.models import (KeyActivity, KEY_STATUSES, KEY_STATUS_DONE,
                              KEY_STATUS_IN_PROGRESS, KEY_PRIORITIES, KEY_PRIORITY_NORMAL)
 from services import key_activity_service as svc
+from utils.security import can_modify, PERM_DENIED_MSG
 
 
 def _qdate(d):
@@ -200,6 +201,9 @@ class KeyActivityDialog(QDialog):
             QMessageBox.warning(self, "خطا", "\n".join(errors))
             return False
         act = self.activity
+        if act is not None and not can_modify(self.technician, act):
+            QMessageBox.warning(self, "عدم دسترسی", PERM_DENIED_MSG)
+            return False
         try:
             if act is None:
                 act = KeyActivity(technician_id=self.technician.id,

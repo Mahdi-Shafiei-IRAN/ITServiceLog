@@ -6,14 +6,18 @@ from PySide6.QtCore import Qt, QDate
 from ui.date_edit import JalaliDateEdit
 from sqlalchemy import inspect as sa_inspect
 from sqlalchemy.orm import Session
+from utils.security import can_modify, PERM_DENIED_MSG
 
 
 class SiteRowEditDialog(QDialog):
-    def __init__(self, db: Session, row, columns, title="ویرایش ردیف", parent=None):
+    def __init__(self, db: Session, row, columns, title="ویرایش ردیف", parent=None,
+                 actor=None, admin_context: bool = True):
         super().__init__(parent)
         self.db = db
         self.row = row
         self.columns = columns
+        self.actor = actor
+        self.admin_context = admin_context
         self.setWindowTitle(title)
         self.setLayoutDirection(Qt.RightToLeft)
         self.setMinimumWidth(440)
@@ -95,6 +99,9 @@ class SiteRowEditDialog(QDialog):
 
     def _save(self):
         target = self.row
+        if not can_modify(self.actor, target, admin_context=self.admin_context):
+            QMessageBox.warning(self, "عدم دسترسی", PERM_DENIED_MSG)
+            return
         if sa_inspect(target).detached:
             target = self.db.merge(target)
         target.report_date = self.date_edit.date().toPython()

@@ -7,6 +7,7 @@ from PySide6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QLabel,
 from PySide6.QtCore import Qt, QDate
 from ui.date_edit import JalaliDateEdit
 from utils import jalali
+from utils.security import can_modify, PERM_DENIED_MSG
 from sqlalchemy.orm import Session, selectinload, joinedload
 from database.connection import SessionLocal, end_read_transaction
 from database.models import ServiceRecord, ServiceRecordTask, Technician, DEPARTMENTS
@@ -25,9 +26,10 @@ def week_start(d):
 
 
 class AdminReportsPage(QWidget):
-    def __init__(self, db_session: Session):
+    def __init__(self, db_session: Session, current_technician=None):
         super().__init__()
         self.db = db_session
+        self.technician = current_technician
         self._runner = AsyncTaskRunner(self)
         self.records = []
         self.all_records = []
@@ -356,13 +358,19 @@ class AdminReportsPage(QWidget):
         record = self._selected_record()
         if not record:
             return
-        EditServiceRecordDialog(self.db, record, self).exec()
+        if not can_modify(self.technician, record, admin_context=True):
+            QMessageBox.warning(self, "عدم دسترسی", PERM_DENIED_MSG)
+            return
+        EditServiceRecordDialog(self.db, record, self, actor=self.technician).exec()
         self.load_data()
 
     def delete_checked(self):
         targets = self._checked_records()
         if not targets:
             QMessageBox.information(self, "توجه", "هیچ رکوردی انتخاب نشده است.")
+            return
+        if any(not can_modify(self.technician, rec, admin_context=True) for rec in targets):
+            QMessageBox.warning(self, "عدم دسترسی", PERM_DENIED_MSG)
             return
         confirm = QMessageBox.question(
             self, "تأیید حذف",

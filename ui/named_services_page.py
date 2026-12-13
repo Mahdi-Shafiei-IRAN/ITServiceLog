@@ -15,6 +15,7 @@ from PySide6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QLabel, QLineE
 from PySide6.QtCore import Qt, QDate
 from ui.date_edit import JalaliDateEdit
 from utils import jalali
+from utils.security import can_modify, is_admin, PERM_DENIED_MSG
 from sqlalchemy.orm import Session, selectinload, joinedload
 
 from database.connection import SessionLocal, end_read_transaction
@@ -161,7 +162,9 @@ class NamedServicesPage(QWidget):
              .join(ServiceRecord, ServiceRecord.id == ServiceRecordTask.service_record_id)
              .filter(ServiceRecordTask.person_name.isnot(None),
                      ServiceRecordTask.person_name != ""))
-        if not admin and tech_id is not None:
+        if not admin:
+            if tech_id is None:
+                return [], []
             q = q.filter(ServiceRecord.technician_id == tech_id)
         lines = q.all()
         lines.sort(key=lambda l: (summary.record_date(l.record) or datetime.min.date(), l.id),
@@ -319,13 +322,19 @@ class NamedServicesPage(QWidget):
         line = self._selected()
         if not line or not line.record:
             return
-        EditServiceRecordDialog(self.db, line.record, self).exec()
+        if not can_modify(self.technician, line.record, admin_context=self.admin):
+            QMessageBox.warning(self, "عدم دسترسی", PERM_DENIED_MSG)
+            return
+        EditServiceRecordDialog(self.db, line.record, self, actor=self.technician).exec()
         self.load_data()
 
     def delete_checked(self):
         targets = self._checked()
         if not targets:
             QMessageBox.information(self, "توجه", "هیچ موردی انتخاب نشده است.")
+            return
+        if any(not can_modify(self.technician, line, admin_context=self.admin) for line in targets):
+            QMessageBox.warning(self, "عدم دسترسی", PERM_DENIED_MSG)
             return
         confirm = QMessageBox.question(
             self, "تأیید حذف",
@@ -335,8 +344,14 @@ class NamedServicesPage(QWidget):
             return
         ids = [line.id for line in targets if line.id is not None]
         if ids:
-            self.db.query(ServiceRecordTask).filter(
-                ServiceRecordTask.id.in_(ids)).delete(synchronize_session=False)
+            del_q = self.db.query(ServiceRecordTask).filter(ServiceRecordTask.id.in_(ids))
+            if not is_admin(self.technician) and not (self.technician is None and self.admin):
+                owned_rec_ids = [
+                    rid for (rid,) in self.db.query(ServiceRecord.id)
+                    .filter(ServiceRecord.technician_id == self.technician.id).all()
+                ]
+                del_q = del_q.filter(ServiceRecordTask.service_record_id.in_(owned_rec_ids))
+            del_q.delete(synchronize_session=False)
         self.db.commit()
         QMessageBox.information(self, "موفق", f"{len(targets)} مورد حذف شد.")
         self.load_data()

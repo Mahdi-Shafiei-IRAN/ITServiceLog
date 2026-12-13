@@ -103,9 +103,10 @@ class MainWindow(QMainWindow):
         # --- تب‌های مدیر ---
         if self.technician.role == "Administrator":
             # گزارشات کلی IT با دو تب داخلی: تعدادی و نام‌دار
-            self.tab_admin_reports = AdminReportsPage(self.db_session)
+            self.tab_admin_reports = AdminReportsPage(
+                self.db_session, current_technician=self.technician)
             self.tab_admin_named = NamedServicesPage(
-                self.db_session, technician=None, admin=True, defer_initial_load=True)
+                self.db_session, technician=self.technician, admin=True, defer_initial_load=True)
             self.tab_admin_it = ReportTabs([
                 ("تعدادی", self.tab_admin_reports),
                 ("نام‌دار", self.tab_admin_named),
@@ -114,7 +115,7 @@ class MainWindow(QMainWindow):
 
             # گزارشات کلی واحد سایت (خودش دو تب داخلی روزانه/پایش دارد)
             self.tab_admin_site = SiteReportsPage(
-                self.db_session, technician=None, admin=True, defer_initial_load=True)
+                self.db_session, technician=self.technician, admin=True, defer_initial_load=True)
             self.tabs.addTab(self.tab_admin_site, "گزارشات کلی واحد سایت")
 
             # گزارش کلی کارهای شاخص: همه‌ی کاربران، فقط‌خواندنی

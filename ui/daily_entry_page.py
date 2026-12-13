@@ -14,9 +14,11 @@ from PySide6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QLabel, QLineE
                                QTextEdit, QMessageBox, QGroupBox, QTableWidget,
                                QTableWidgetItem, QComboBox, QHeaderView, QSplitter,
                                QAbstractItemView, QCompleter)
-from PySide6.QtCore import Qt, QDate
+from PySide6.QtCore import Qt, QDate, Signal
 from ui.date_edit import JalaliDateEdit
+from reports import summary
 from utils import jalali
+from utils.security import can_modify, PERM_DENIED_MSG
 from sqlalchemy.orm import Session, selectinload
 
 from database.connection import end_read_transaction
@@ -28,14 +30,22 @@ NAMED_COLUMNS = ["خدمت", "نام فرد", "داخلی", "توضیح"]
 
 
 class DailyEntryPage(QWidget):
-    def __init__(self, db_session: Session, current_technician, department=DEPT_IT, parent=None):
+    edit_finished = Signal()
+
+    def __init__(self, db_session: Session, current_technician, department=DEPT_IT, parent=None,
+                 editing_record: ServiceRecord = None, actor=None):
         super().__init__(parent)
         self.db = db_session
         self.technician = current_technician
+        self.actor = actor
         self.department = department
+        self._editing_mode = editing_record is not None
+        self._pinned_record_id = editing_record.id if editing_record is not None else None
+        self._initial_edit_date = (summary.record_date(editing_record)
+                                   if editing_record is not None else None)
         # واحد سایت مثل قبل تیکی است؛ تعداد کنارش اختیاری است. واحد IT فقط تعدادی است.
         self.use_checkboxes = (department == DEPT_SITE)
-        self.record = None            # برگه‌ی روزانه‌ی در حال ویرایش
+        self.record = editing_record  # برگه‌ی روزانه‌ی در حال ویرایش
         self.count_widgets = {}       # task_id -> CountStepper
         self.task_items = {}          # task_id -> QTreeWidgetItem (برای تیک‌ها)
         self.note_widgets = {}        # task_id -> QLineEdit توضیح کوتاه (واحد سایت)
@@ -59,8 +69,17 @@ class DailyEntryPage(QWidget):
         self.date_edit = JalaliDateEdit()
         self.date_edit.setCalendarPopup(True)
         self.date_edit.setDisplayFormat("yyyy/MM/dd")
-        self.date_edit.setDate(QDate.currentDate())
-        self.date_edit.dateChanged.connect(self.load_data)
+        if self._editing_mode and self._initial_edit_date is not None:
+            d = self._initial_edit_date
+            self.date_edit.setDate(QDate(d.year, d.month, d.day))
+        else:
+            self.date_edit.setDate(QDate.currentDate())
+        if self._editing_mode:
+            # در حالت ویرایشِ یک گزارش مشخص، تغییر تاریخ نباید فرم را پاک و روز دیگری را لود کند؛
+            # بلکه تاریخِ همین گزارش هنگام ذخیره به تاریخ جدید منتقل می‌شود.
+            self.date_edit.dateChanged.connect(self._on_edit_date_changed)
+        else:
+            self.date_edit.dateChanged.connect(self.load_data)
 
         btn_today = QPushButton("امروز")
         btn_today.setProperty("variant", "ghost")
@@ -328,9 +347,30 @@ class DailyEntryPage(QWidget):
                         ServiceRecord.report_date == day)
                 .first())
 
+    def _on_edit_date_changed(self, *_):
+        if not self._editing_mode or not self.record:
+            return
+        new_day = self.selected_date()
+        orig_day = summary.record_date(self.record)
+        if orig_day and new_day != orig_day:
+            self.lbl_state.setText(
+                f"تاریخ گزارش #{self.record.id} از {jalali.fmt(orig_day)} به "
+                f"{jalali.fmt(new_day)} تغییر خواهد کرد — برای ثبت نهایی «ذخیره‌ی گزارش روز» را بزنید.")
+        else:
+            self.lbl_state.setText(
+                f"گزارش ثبت‌شده‌ی این روز (کد #{self.record.id}) بارگذاری شد؛ "
+                "می‌توانید ویرایش کنید و دوباره ذخیره بزنید.")
+
     def _load_existing_record(self):
-        day = self.selected_date()
-        self.record = self.find_record(day)
+        if self._editing_mode and self._pinned_record_id is not None:
+            self.record = (self.db.query(ServiceRecord)
+                           .populate_existing()
+                           .options(selectinload(ServiceRecord.tasks))
+                           .filter(ServiceRecord.id == self._pinned_record_id)
+                           .first())
+        else:
+            day = self.selected_date()
+            self.record = self.find_record(day)
 
         self._clear_counts()
         if self.named_table is not None:
@@ -484,7 +524,37 @@ class DailyEntryPage(QWidget):
                                 "حداقل یک خدمت با تعداد، یا یک مورد نام‌دار وارد کنید.")
             return
 
-        record = self.record or self.find_record(day)
+        if self._editing_mode:
+            record = self.record
+            if record is None:
+                QMessageBox.warning(self, "خطا", "این گزارش دیگر وجود ندارد (احتمالاً حذف شده است).")
+                return
+            if not can_modify(self.actor, record, admin_context=(self.actor is None)):
+                QMessageBox.warning(self, "عدم دسترسی", PERM_DENIED_MSG)
+                return
+            conflict = self.find_record(day)
+            if conflict is not None and conflict.id != record.id:
+                confirm = QMessageBox.question(
+                    self,
+                    "تداخل تاریخ گزارش",
+                    f"برای تاریخ {jalali.fmt(day)} از قبل گزارش دیگری (کد #{conflict.id}) ثبت شده است.\n\n"
+                    "آیا می‌خواهید گزارش فعلی جایگزین گزارشِ قبلیِ آن تاریخ شود؟",
+                    QMessageBox.Yes | QMessageBox.No,
+                    QMessageBox.No,
+                )
+                if confirm != QMessageBox.Yes:
+                    return
+                for old_line in list(conflict.tasks):
+                    self.db.delete(old_line)
+                self.db.delete(conflict)
+                self.db.flush()
+        else:
+            record = self.record or self.find_record(day)
+            eff_actor = self.actor or self.technician
+            if record is not None and not can_modify(eff_actor, record):
+                QMessageBox.warning(self, "عدم دسترسی", PERM_DENIED_MSG)
+                return
+
         if record is None:
             record = ServiceRecord(
                 technician_id=self.technician.id,
@@ -498,7 +568,8 @@ class DailyEntryPage(QWidget):
             self.db.add(record)
             self.db.flush()
         else:
-            record.technician_name_snapshot = self.technician.full_name
+            if self.technician and getattr(self.technician, "full_name", None):
+                record.technician_name_snapshot = self.technician.full_name
             record.department = self.department
             record.report_date = day
             for line in list(record.tasks):
@@ -531,7 +602,10 @@ class DailyEntryPage(QWidget):
         QMessageBox.information(
             self, "موفق",
             f"گزارش {jalali.fmt(day)} ذخیره شد. مجموع خدمات ثبت‌شده: {total}")
-        self.load_data()
+        if self._editing_mode:
+            self.edit_finished.emit()
+        else:
+            self.load_data()
 
     def _placeholder_employee_id(self):
         emp = self.db.query(Employee).filter_by(full_name="—").first()
@@ -554,13 +628,18 @@ class DailyEntryPage(QWidget):
 
     def delete_record(self):
         day = self.selected_date()
-        record = self.record or self.find_record(day)
+        record = self.record if self._editing_mode else (self.record or self.find_record(day))
         if not record:
             QMessageBox.information(self, "توجه", "برای این تاریخ گزارشی ثبت نشده است.")
             return
+        eff_actor = self.actor if self._editing_mode else (self.actor or self.technician)
+        if not can_modify(eff_actor, record, admin_context=(eff_actor is None and self._editing_mode)):
+            QMessageBox.warning(self, "عدم دسترسی", PERM_DENIED_MSG)
+            return
+        target_day = summary.record_date(record) or day
         confirm = QMessageBox.question(
             self, "تأیید حذف",
-            f"کل گزارش تاریخ {jalali.fmt(day)} حذف شود؟ این عملیات قابل بازگشت نیست.",
+            f"کل گزارش تاریخ {jalali.fmt(target_day)} حذف شود؟ این عملیات قابل بازگشت نیست.",
             QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
         if confirm != QMessageBox.Yes:
             return
@@ -569,4 +648,7 @@ class DailyEntryPage(QWidget):
         self.db.delete(record)
         self.db.commit()
         self.record = None
-        self.load_data()
+        if self._editing_mode:
+            self.edit_finished.emit()
+        else:
+            self.load_data()

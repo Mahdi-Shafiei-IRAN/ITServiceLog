@@ -16,6 +16,7 @@ from PySide6.QtGui import QColor
 from PySide6.QtCore import Qt, QDate, QItemSelection, QItemSelectionModel
 from ui.date_edit import JalaliDateEdit
 from utils import jalali
+from utils.security import can_modify, PERM_DENIED_MSG
 from sqlalchemy.orm import selectinload
 
 from database.connection import SessionLocal, end_read_transaction
@@ -702,6 +703,10 @@ class KeyActivitiesPage(QWidget):
             self.current = None
             self._current_id = None
             self.load_data()
+            return None
+        if not can_modify(self.technician, act):
+            QMessageBox.warning(self, "عدم دسترسی", PERM_DENIED_MSG)
+            return None
         return act
 
     def edit_activity(self):

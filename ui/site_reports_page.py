@@ -15,6 +15,7 @@ from PySide6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QLabel, QLineE
 from PySide6.QtCore import Qt, QDate
 from ui.date_edit import JalaliDateEdit
 from utils import jalali
+from utils.security import can_modify, is_admin, PERM_DENIED_MSG
 from sqlalchemy.orm import Session
 
 from database.connection import SessionLocal, end_read_transaction
@@ -183,7 +184,9 @@ class SiteReportsPage(QWidget):
                      for t in db.query(Technician).populate_existing().filter_by(is_active=True).all()]
         dq = db.query(SiteDailyActivity).populate_existing()
         nq = db.query(SiteNetworkStat).populate_existing()
-        if not admin and tech_id is not None:
+        if not admin:
+            if tech_id is None:
+                return [], [], []
             dq = dq.filter(SiteDailyActivity.technician_id == tech_id)
             nq = nq.filter(SiteNetworkStat.technician_id == tech_id)
         daily_rows = dq.order_by(SiteDailyActivity.report_date.desc(),
@@ -382,8 +385,15 @@ class SiteReportsPage(QWidget):
         if row < 0 or row >= len(shown):
             QMessageBox.information(self, "توجه", "ابتدا یک ردیف را انتخاب کنید.")
             return
+        target = shown[row]
+        if not can_modify(self.technician, target, admin_context=self.admin):
+            QMessageBox.warning(self, "عدم دسترسی", PERM_DENIED_MSG)
+            return
         title = "ویرایش ردیف گزارش روزانه" if columns is DAILY_COLUMNS else "ویرایش ردیف پایش شبکه‌ها"
-        dlg = SiteRowEditDialog(self.db, shown[row], columns, title=title, parent=self)
+        dlg = SiteRowEditDialog(
+            self.db, target, columns, title=title, parent=self,
+            actor=self.technician, admin_context=self.admin,
+        )
         if dlg.exec():
             self.load_data()
 
@@ -392,6 +402,9 @@ class SiteReportsPage(QWidget):
         targets = self._checked(table, shown)
         if not targets:
             QMessageBox.information(self, "توجه", "هیچ ردیفی انتخاب نشده است.")
+            return
+        if any(not can_modify(self.technician, r, admin_context=self.admin) for r in targets):
+            QMessageBox.warning(self, "عدم دسترسی", PERM_DENIED_MSG)
             return
         confirm = QMessageBox.question(
             self, "تأیید حذف",
@@ -402,7 +415,10 @@ class SiteReportsPage(QWidget):
         model = type(targets[0])
         ids = [r.id for r in targets if r.id is not None]
         if ids:
-            self.db.query(model).filter(model.id.in_(ids)).delete(synchronize_session=False)
+            del_q = self.db.query(model).filter(model.id.in_(ids))
+            if not is_admin(self.technician) and not (self.technician is None and self.admin):
+                del_q = del_q.filter(model.technician_id == self.technician.id)
+            del_q.delete(synchronize_session=False)
         self.db.commit()
         QMessageBox.information(self, "موفق", f"{len(targets)} ردیف حذف شد.")
         self.load_data()

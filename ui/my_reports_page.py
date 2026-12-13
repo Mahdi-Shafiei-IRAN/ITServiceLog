@@ -9,6 +9,7 @@ from PySide6.QtWidgets import (
 from PySide6.QtCore import Qt, QDate
 from ui.date_edit import JalaliDateEdit
 from utils import jalali
+from utils.security import can_modify, is_admin, PERM_DENIED_MSG
 from sqlalchemy.orm import Session, selectinload, joinedload
 from database.connection import SessionLocal, end_read_transaction
 from database.models import ServiceRecord, ServiceRecordTask, DEPARTMENTS
@@ -396,13 +397,19 @@ class MyReportsPage(QWidget):
         record = self._selected_record()
         if not record:
             return
-        EditServiceRecordDialog(self.db, record, self).exec()
+        if not can_modify(self.technician, record):
+            QMessageBox.warning(self, "عدم دسترسی", PERM_DENIED_MSG)
+            return
+        EditServiceRecordDialog(self.db, record, self, actor=self.technician).exec()
         self.load_records()
 
     def delete_checked(self):
         targets = self._checked_records()
         if not targets:
             QMessageBox.information(self, "توجه", "هیچ گزارشی انتخاب نشده است.")
+            return
+        if any(not can_modify(self.technician, rec) for rec in targets):
+            QMessageBox.warning(self, "عدم دسترسی", PERM_DENIED_MSG)
             return
         confirm = QMessageBox.question(
             self, "تأیید حذف",
@@ -413,10 +420,15 @@ class MyReportsPage(QWidget):
             return
         ids = [rec.id for rec in targets if rec.id is not None]
         if ids:
-            self.db.query(ServiceRecordTask).filter(
-                ServiceRecordTask.service_record_id.in_(ids)).delete(synchronize_session=False)
-            self.db.query(ServiceRecord).filter(
-                ServiceRecord.id.in_(ids)).delete(synchronize_session=False)
+            rec_q = self.db.query(ServiceRecord).filter(ServiceRecord.id.in_(ids))
+            if not is_admin(self.technician):
+                rec_q = rec_q.filter(ServiceRecord.technician_id == self.technician.id)
+            allowed_ids = [rid for (rid,) in rec_q.with_entities(ServiceRecord.id).all()]
+            if allowed_ids:
+                self.db.query(ServiceRecordTask).filter(
+                    ServiceRecordTask.service_record_id.in_(allowed_ids)).delete(synchronize_session=False)
+                self.db.query(ServiceRecord).filter(
+                    ServiceRecord.id.in_(allowed_ids)).delete(synchronize_session=False)
         self.db.commit()
         QMessageBox.information(self, "موفق", f"{len(targets)} گزارش حذف شد.")
         self.load_records()
